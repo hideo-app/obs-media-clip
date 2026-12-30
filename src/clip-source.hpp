@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+// Media Clip - OBS Studio plugin
+// Copyright (C) 2026 Gabriele C.
+//
+// The "Media Clip" source. Pictures go through a hidden async child source, so
+// OBS does the colour conversion; the clip source draws it with the fade.
+
+#pragma once
+
+#include "clip-player.hpp"
+
+#include <obs-module.h>
+#include <graphics/vec4.h>
+
+#include <memory>
+
+#define MC_SOURCE_ID "media_clip_source"
+
+/* setting: instance used by the clip editor (starts paused, no fades while paused) */
+#define MC_S_EDITOR "editor_preview"
+
+class ClipSource {
+public:
+	ClipSource(obs_data_t *settings, obs_source_t *source);
+	~ClipSource();
+
+	void Update(obs_data_t *settings);
+	void Activate();
+	void Deactivate();
+	void VideoTick();
+	void VideoRender();
+	uint32_t Width() const;
+	uint32_t Height() const;
+	gs_color_space ColorSpace(size_t count, const gs_color_space *preferred) const;
+	void EnumActive(obs_source_enum_proc_t cb, void *param);
+
+	mc::ClipPlayer &Player() { return *player; }
+	void FadeOutAndStop();
+	/* The editor is shown inside the properties window: no button needed. */
+	std::atomic<const void *> embedded{nullptr};
+	obs_properties_t *Properties();
+
+	static mc::ClipParams ReadParams(obs_data_t *settings);
+
+private:
+	void OutputVideo(const mc::MediaItem &item, uint64_t ts, bool still);
+	void OutputAudio(const mc::MediaItem &item, uint64_t ts);
+
+	obs_source_t *source;
+	obs_source_t *child = nullptr;
+	std::unique_ptr<mc::ClipPlayer> player;
+	std::atomic<uint16_t> maxLuminance{0};
+	std::atomic<int> width{0}, height{0};
+	std::atomic<bool> clearOnEnd{true};
+	std::atomic<int64_t> fadeOutUs{0};
+	bool restartOnActivate = true;
+	const unsigned editorId;
+	bool editor = false;
+	bool queued = false; /* player thread: pictures sent since the last still */
+
+	/* graphics thread */
+	std::atomic<float> gain{1.0f};
+	std::atomic<bool> toTransparent{false};
+	std::atomic<uint32_t> fadeColor{0xFF000000};
+	gs_texrender_t *texrender = nullptr;
+
+	obs_hotkey_pair_id hkPlay = OBS_INVALID_HOTKEY_PAIR_ID;
+	obs_hotkey_id hkRestart = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id hkStop = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id hkFade = OBS_INVALID_HOTKEY_ID;
+};
+
+bool RegisterClipSource();
+void FreeClipSource();

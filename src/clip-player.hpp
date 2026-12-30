@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+// Media Clip - OBS Studio plugin
+// Copyright (C) 2026 Gabriele C.
+//
+// Plays the selected range of a file in real time on its own thread. Does not
+// depend on OBS: pictures and sound are handed over through callbacks.
+
+#pragma once
+
+#include "clip-params.hpp"
+#include "media-decoder.hpp"
+
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <thread>
+
+namespace mc {
+
+enum class PlayState { None, Playing, Paused, Stopped, Ended, Error };
+
+class ClipPlayer {
+public:
+	/* All called from the player thread, without locks held. */
+	struct Callbacks {
+		std::function<uint64_t()> now; /* ns, same clock as the timestamps */
+		/* still: picture to hold, the clip is not playing */
+		std::function<void(const MediaItem &, uint64_t ts, bool still)> video;
+		std::function<void(const MediaItem &, uint64_t ts)> audio; /* faded */
+		std::function<void(const MediaInfo &)> opened;
+		std::function<void(const std::string &)> error;
+		std::function<void()> started;
+		std::function<void()> stopped;
+		std::function<void()> ended;
+	};
+
+	explicit ClipPlayer(Callbacks callbacks);
+	~ClipPlayer();
+	ClipPlayer(const ClipPlayer &) = delete;
+	ClipPlayer &operator=(const ClipPlayer &) = delete;
+
+	/* Fades, end and loop change on the fly, a new start point from the next
+	 * start on; a new file restarts the clip if it is playing. */
+	void SetParams(const ClipParams &p);
+	ClipParams GetParams() const;
+	void Restart();
+	void SetPaused(bool paused);
+	void Stop();
+	/* Shows the picture at a file position; keeps playing if it was. */
+	void Seek(int64_t us);
+	void FadeOutAndStop(int64_t durationUs);
+
+	struct Status {
+		PlayState state = PlayState::None;
+		int64_t positionUs = 0; /* in the file */
+		int64_t startUs = 0;
+		int64_t endUs = 0; /* kNoEnd if unknown */
+		double gain = 1.0;
+		MediaInfo info;
+	};
+	Status GetStatus() const;
+
+private:
+	struct Commands {
+		bool open = false;
+		bool prime = false; /* start point changed while idle */
+		bool restart = false;
+		bool stop = false;
+		bool wake = false;
+		std::optional<bool> pause;
+		std::optional<int64_t> seek;
+		bool Any() const { return open || prime || restart || stop || wake || pause || seek; }
+	};
+
+	void Run();
+	void Handle(const Commands &c);
+	void Step();
+	void Open();
+	void Prime(int64_t us);
+	void StartFrom(int64_t us);
+	void ShowPicture(int64_t us);
+	void Finish();
+	bool WaitUntil(uint64_t os);
+	bool Fetch();
+
+	int64_t PositionLocked() const;
+	int64_t EndLocked() const;
+	double GainLocked(int64_t pos) const;
+	void SetIdle(PlayState s, int64_t pos);
+
+	const Callbacks cb;
+
+	mutable std::mutex mutex;
+	std::condition_variable cond;
+	Commands commands;
+	ClipParams params;
+	MediaInfo info;
+	int64_t start = 0, end = kNoEnd;
+	int64_t runStart = 0; /* start point of the clip being played */
+	PlayState state = PlayState::None;
+	uint64_t anchorOs = 0; /* playing: file position anchorPos at time anchorOs */
+	int64_t anchorPos = 0; /* otherwise: current position */
+	int64_t manualStart = -1, manualLen = 0; /* fade out and stop */
+	bool quit = false;
+
+	/* player thread only */
+	MediaDecoder decoder;
+	std::deque<MediaItem> pending;
+	int64_t primedAt = -1; /* pending holds the clip from this position */
+	int64_t lastEnd = 0;
+
+	std::thread thread;
+};
+
+} // namespace mc

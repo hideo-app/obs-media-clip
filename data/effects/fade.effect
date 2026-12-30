@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+// Media Clip - OBS Studio plugin
+// Copyright (C) 2026 Gabriele C.
+//
+// Fades a picture to a colour or to transparent. Input and output are linear
+// with premultiplied alpha; the mix with the colour is done on sRGB-encoded
+// values, like the OBS fade transitions, so that it looks even to the eye.
+
+uniform float4x4  ViewProj;
+uniform texture2d image;
+uniform float     gain;      // 0 = faded, 1 = untouched
+uniform float     fade_alpha; // alpha multiplier (fade to transparent)
+uniform float3    color;     // sRGB encoded
+uniform float     white;     // value of SDR white in the input
+
+sampler_state pointSampler {
+	Filter   = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v;
+	v.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v.uv  = v_in.uv;
+	return v;
+}
+
+float encode1(float u)
+{
+	float a = abs(u);
+	float e = (a <= 0.0031308) ? (12.92 * a) : (1.055 * pow(a, 1.0 / 2.4) - 0.055);
+	return (u < 0.0) ? -e : e;
+}
+
+float decode1(float u)
+{
+	float a = abs(u);
+	float d = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);
+	return (u < 0.0) ? -d : d;
+}
+
+float4 Mixed(float2 uv)
+{
+	float4 c = image.Sample(pointSampler, uv);
+	float3 e = c.rgb / white;
+	e = float3(encode1(e.r), encode1(e.g), encode1(e.b));
+	return float4(lerp(color * c.a, e, gain), c.a);
+}
+
+float4 PSLinear(VertData v_in) : TARGET
+{
+	float4 c = Mixed(v_in.uv);
+	return float4(float3(decode1(c.r), decode1(c.g), decode1(c.b)) * white, c.a) * fade_alpha;
+}
+
+float4 PSEncoded(VertData v_in) : TARGET
+{
+	return Mixed(v_in.uv) * fade_alpha;
+}
+
+technique DrawLinear
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLinear(v_in);
+	}
+}
+
+technique DrawEncoded
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSEncoded(v_in);
+	}
+}

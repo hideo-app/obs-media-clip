@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT
+// Media Clip - OBS Studio plugin
+// Copyright (C) 2026 Gabriele C.
+//
+// Test plugin: opens the properties of a clip source in the real OBS, uses the
+// embedded editor with the mouse and checks the settings. See CMakeLists.txt.
+
+#include <obs-module.h>
+#include <obs-frontend-api.h>
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QEventLoop>
+#include <QMainWindow>
+#include <QMouseEvent>
+#include <QPushButton>
+#include <QScreen>
+#include <QTimer>
+
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+
+static QString g_out;
+
+/* obs64.exe has no console */
+static void Log(const char *format, ...)
+{
+	FILE *f = fopen((g_out + "/ui.log").toUtf8().constData(), "a");
+	if (!f)
+		return;
+	va_list a;
+	va_start(a, format);
+	vfprintf(f, format, a);
+	va_end(a);
+	fclose(f);
+}
+#define printf Log
+#include "check.hpp"
+
+OBS_DECLARE_MODULE()
+
+static void Wait(int ms)
+{
+	QEventLoop loop;
+	QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+	loop.exec();
+}
+
+static QDialog *Window()
+{
+	for (QWidget *w : QApplication::topLevelWidgets())
+		if (w->isVisible() && strcmp(w->metaObject()->className(), "OBSBasicProperties") == 0)
+			return (QDialog *)w;
+	return nullptr;
+}
+
+static void Shot(QWidget *w, const char *name)
+{
+	const QRect r = w->frameGeometry();
+	w->screen()->grabWindow(0, r.x(), r.y(), r.width(), r.height()).save(g_out + "/" + name);
+}
+
+static void Mouse(QWidget *w, QEvent::Type type, QPointF at)
+{
+	const bool move = type == QEvent::MouseMove;
+	QMouseEvent e(type, at, w->mapToGlobal(at), move ? Qt::NoButton : Qt::LeftButton,
+		      type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+	QApplication::sendEvent(w, &e);
+}
+
+static void Drag(QWidget *w, double from, double to, double y)
+{
+	Mouse(w, QEvent::MouseButtonPress, {from, y});
+	Mouse(w, QEvent::MouseMove, {(from + to) / 2, y});
+	Mouse(w, QEvent::MouseMove, {to, y});
+	Mouse(w, QEvent::MouseButtonRelease, {to, y});
+}
+
+static double Get(obs_source_t *s, const char *key)
+{
+	obs_data_t *d = obs_source_get_settings(s);
+	const double v = obs_data_get_double(d, key);
+	obs_data_release(d);
+	return v;
+}
+
+static bool HasEditButton(QWidget *w)
+{
+	for (QPushButton *b : w->findChildren<QPushButton *>())
+		if (b->isVisible() && b->text().startsWith(QString::fromUtf8("Edit clip")))
+			return true;
+	return false;
+}
+
+static void Press(QWidget *w, QDialogButtonBox::StandardButton b)
+{
+	auto *box = w->findChild<QDialogButtonBox *>("buttonBox");
+	CHECK(box != nullptr);
+	if (box)
+		box->button(b)->click();
+}
+
+static void Test()
+{
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "file", getenv("MC_UI_CLIP"));
+	obs_data_set_double(d, "start", 4.0);
+	obs_data_set_double(d, "end", 15.0);
+	obs_data_set_double(d, "fade_in", 2.0);
+	obs_source_t *s = obs_source_create("media_clip_source", "clip", d, nullptr);
+	obs_data_release(d);
+	CHECK(s != nullptr);
+	obs_source_t *scene = obs_frontend_get_current_scene();
+	obs_scene_add(obs_scene_from_source(scene), s);
+	obs_source_release(scene);
+	Wait(500);
+	CHECK(obs_source_media_get_state(s) == OBS_MEDIA_STATE_PLAYING); /* on air */
+
+	obs_frontend_open_source_properties(s);
+	Wait(1500);
+	QDialog *w = Window();
+	CHECK(w != nullptr);
+	QWidget *panel = w ? w->findChild<QWidget *>("mediaClipEditor") : nullptr;
+	CHECK(panel != nullptr);
+	if (!panel) {
+		if (w)
+			Shot(w, "ui1.png");
+		obs_source_release(s);
+		return;
+	}
+	CHECK(!HasEditButton(w));
+	CHECK(!w->findChild<QWidget *>("preview")->isVisible());
+	printf("window %dx%d, panel %dx%d\n", w->width(), w->height(), panel->width(), panel->height());
+
+	const auto spins = panel->findChildren<QDoubleSpinBox *>();
+	CHECK(spins.size() == 6);
+	CHECK_NEAR(spins[0]->value(), 4, 0);
+	CHECK_NEAR(spins[1]->value(), 15, 0);
+	CHECK_NEAR(spins[2]->value(), 2, 0);
+	QWidget *line = nullptr;
+	for (QWidget *c : panel->findChildren<QWidget *>())
+		if (c->sizeHint() == QSize(700, 116))
+			line = c;
+	CHECK(line != nullptr);
+	const double width = line->width() - 28;
+	auto x = [width](double t) { return 14 + t / 20.0 * width; };
+
+	/* start 4 -> 6 s, fade out 0 -> 3 s, end typed; the clip on air goes on */
+	Drag(line, x(4), x(6), 80);
+	Drag(line, x(15), x(12), 33);
+	spins[1]->setValue(16.5);
+	Drag(line, x(9), x(9), 80); /* playhead */
+	CHECK_NEAR(Get(s, "start"), 6, 0.05);
+	CHECK_NEAR(Get(s, "end"), 16.5, 0.001);
+	CHECK_NEAR(Get(s, "fade_in"), 2, 0.001);
+	CHECK_NEAR(Get(s, "fade_out"), 3, 0.05);
+	/* own fades for the sound: they begin as a copy, then move alone */
+	QCheckBox *separate = nullptr;
+	for (QCheckBox *c : panel->findChildren<QCheckBox *>())
+		if (c->text().startsWith("Separate"))
+			separate = c;
+	CHECK(separate && separate->isEnabled() && !spins[4]->isVisible());
+	separate->click();
+	Wait(50);
+	CHECK(spins[4]->isVisible());
+	CHECK_NEAR(Get(s, "audio_fade_in"), 2, 0.001);
+	CHECK_NEAR(Get(s, "audio_fade_out"), 3, 0.05);
+	Drag(line, x(8), x(10), line->height() - 14);
+	CHECK_NEAR(Get(s, "audio_fade_in"), 4, 0.1);
+	CHECK_NEAR(Get(s, "fade_in"), 2, 0.001);
+	spins[5]->setValue(1.5);
+	CHECK_NEAR(Get(s, "audio_fade_out"), 1.5, 0.001);
+	CHECK_NEAR(Get(s, "fade_out"), 3, 0.05);
+	const int64_t t0 = obs_source_media_get_time(s);
+	Wait(700);
+	CHECK(obs_source_media_get_state(s) == OBS_MEDIA_STATE_PLAYING);
+	CHECK_NEAR(obs_source_media_get_time(s) - t0, 700, 120);
+	Shot(w, "ui1.png");
+
+	/* another property rebuilds the form: the editor stays, no button */
+	d = obs_data_create();
+	obs_data_set_string(d, "fade_to", "color");
+	obs_source_update(s, d);
+	obs_data_release(d);
+	obs_source_update_properties(s);
+	Wait(400);
+	CHECK(w->findChildren<QWidget *>("mediaClipEditor").size() == 1);
+	CHECK(!HasEditButton(w));
+	CHECK_NEAR(spins[0]->value(), 6, 0.05);
+
+	/* another file: the points are reset, the fades stay */
+	d = obs_data_create();
+	obs_data_set_string(d, "file", getenv("MC_UI_CLIP2"));
+	obs_source_update(s, d);
+	obs_data_release(d);
+	Wait(1000);
+	CHECK_NEAR(spins[0]->value(), 0, 0);
+	CHECK_NEAR(spins[1]->value(), 6, 0.1);
+	CHECK_NEAR(Get(s, "start"), 0, 0);
+	CHECK_NEAR(Get(s, "end"), 0, 0);
+	Shot(w, "ui2.png");
+
+	/* Cancel puts everything back, without asking to save. (MC_UI_CLIP2 must
+	 * not be longer than MC_UI_CLIP: libobs moves a setting that grows to
+	 * the end, and OBS then asks for any source.) */
+	QTimer::singleShot(400, qApp, [s]() {
+		if (QWidget *box = QApplication::activeModalWidget()) {
+			obs_data_t *now = obs_source_get_settings(s);
+			printf("unexpected question, settings: %s\n", obs_data_get_json(now));
+			obs_data_release(now);
+			CHECK(!"question on Cancel");
+			box->close();
+		}
+	});
+	Press(w, QDialogButtonBox::Cancel);
+	Wait(500);
+	CHECK(Window() == nullptr);
+	CHECK_NEAR(Get(s, "start"), 4, 0);
+	CHECK_NEAR(Get(s, "end"), 15, 0);
+	CHECK_NEAR(Get(s, "fade_out"), 0, 0);
+	CHECK_NEAR(Get(s, "audio_fade_in"), 0, 0);
+
+	/* opened again, OK right after a change */
+	obs_frontend_open_source_properties(s);
+	Wait(1000);
+	w = Window();
+	panel = w ? w->findChild<QWidget *>("mediaClipEditor") : nullptr;
+	CHECK(panel != nullptr);
+	if (panel) {
+		panel->findChildren<QDoubleSpinBox *>()[0]->setValue(5);
+		Press(w, QDialogButtonBox::Ok);
+	}
+	Wait(500);
+	CHECK(Window() == nullptr);
+	CHECK_NEAR(Get(s, "start"), 5, 0);
+	obs_source_media_restart(s);
+	Wait(300);
+	CHECK(obs_source_media_get_duration(s) == 10000);
+
+	/* no file yet */
+	obs_source_t *empty = obs_source_create("media_clip_source", "empty", nullptr, nullptr);
+	obs_frontend_open_source_properties(empty);
+	Wait(800);
+	w = Window();
+	CHECK(w && w->findChild<QWidget *>("mediaClipEditor"));
+	if (w) {
+		Shot(w, "ui3.png");
+		w->close();
+	}
+	Wait(300);
+	obs_source_release(empty);
+	obs_source_release(s);
+}
+
+static void OnEvent(obs_frontend_event e, void *)
+{
+	if (e != OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		return;
+	QTimer::singleShot(1000, qApp, []() {
+		Test();
+		printf("ui: %d failures\n", fails);
+		((QMainWindow *)obs_frontend_get_main_window())->close();
+	});
+}
+
+bool obs_module_load(void)
+{
+	const char *out = getenv("MC_UI_OUT");
+	if (!out)
+		return false;
+	g_out = QString::fromUtf8(out);
+	if (getenv("MC_UI_RUNNING")) /* OBS can find the module twice */
+		return false;
+	_putenv("MC_UI_RUNNING=1");
+	obs_frontend_add_event_callback(OnEvent, nullptr);
+	return true;
+}

@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MIT
+// Media Clip - OBS Studio plugin
+// Copyright (C) 2026 Gabriele C.
+
+#include "clip-player.hpp"
+
+#include <chrono>
+
+namespace mc {
+
+/* Pictures and sound are handed over slightly early, with exact timestamps. */
+static constexpr uint64_t kLeadNs = 8000000;
+/* Later than this (slow disk, heavy decoding): shift the clock, do not rush. */
+static constexpr uint64_t kMaxLateNs = 150000000;
+
+ClipPlayer::ClipPlayer(Callbacks callbacks) : cb(std::move(callbacks))
+{
+	thread = std::thread([this]() { Run(); });
+}
+
+ClipPlayer::~ClipPlayer()
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		quit = true;
+	}
+	decoder.abort = true;
+	cond.notify_all();
+	thread.join();
+}
+
+/* ---- any thread ---------------------------------------------------------- */
+
+void ClipPlayer::SetParams(const ClipParams &p)
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	const bool reopen = p.path != params.path || p.hwDecode != params.hwDecode;
+	const int64_t oldStart = start;
+	params = p;
+	if (reopen) {
+		commands.open = true;
+		info = MediaInfo(); /* no longer valid */
+	} else {
+		ResolveRange(params, info.durationUs, start, end);
+		if (start != oldStart && state != PlayState::Playing)
+			commands.prime = true;
+		commands.wake = true;
+	}
+	cond.notify_all();
+}
+
+ClipParams ClipPlayer::GetParams() const
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	return params;
+}
+
+void ClipPlayer::Restart()
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	commands.stop = false;
+	commands.pause.reset();
+	commands.seek.reset();
+	commands.restart = true;
+	cond.notify_all();
+}
+
+void ClipPlayer::SetPaused(bool paused)
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	commands.pause = paused;
+	cond.notify_all();
+}
+
+void ClipPlayer::Stop()
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	commands.restart = false;
+	commands.pause.reset();
+	commands.seek.reset();
+	commands.stop = true;
+	cond.notify_all();
+}
+
+void ClipPlayer::Seek(int64_t us)
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	commands.seek = std::max<int64_t>(0, us); /* only the latest one counts */
+	cond.notify_all();
+}
+
+void ClipPlayer::FadeOutAndStop(int64_t durationUs)
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	if (state != PlayState::Playing) {
+		commands.stop = true;
+	} else if (manualStart < 0) {
+		manualStart = PositionLocked();
+		manualLen = std::max<int64_t>(1, durationUs);
+		commands.wake = true;
+	}
+	cond.notify_all();
+}
+
+ClipPlayer::Status ClipPlayer::GetStatus() const
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	Status s;
+	s.state = state;
+	s.positionUs = PositionLocked();
+	s.startUs = state == PlayState::Playing ? runStart : start;
+	s.endUs = end;
+	s.gain = GainLocked(s.positionUs);
+	s.info = info;
+	return s;
+}
+
+int64_t ClipPlayer::PositionLocked() const
+{
+	if (state != PlayState::Playing)
+		return anchorPos;
+	const uint64_t now = cb.now();
+	const int64_t pos = now > anchorOs ? anchorPos + (int64_t)((now - anchorOs) / 1000) : anchorPos;
+	return std::min(pos, EndLocked());
+}
+
+/* End of the range, or of a "fade out and stop" that comes first. */
+int64_t ClipPlayer::EndLocked() const
+{
+	return manualStart >= 0 ? std::min(end, manualStart + manualLen) : end;
+}
+
+double ClipPlayer::GainLocked(int64_t pos) const
+{
+	double g = FadeGain(pos, runStart, end, params.fadeInUs, params.fadeOutUs);
+	if (manualStart >= 0)
+		g *= std::clamp(1.0 - (double)(pos - manualStart) / (double)manualLen, 0.0, 1.0);
+	return g;
+}
+
+/* ---- player thread ------------------------------------------------------- */
+
+void ClipPlayer::Run()
+{
+	for (;;) {
+		Commands c;
+		bool playing;
+		{
+			std::unique_lock<std::mutex> lock(mutex);
+			cond.wait(lock, [this]() { return quit || commands.Any() || state == PlayState::Playing; });
+			if (quit)
+				return;
+			c = commands;
+			commands = Commands();
+		}
+		if (c.Any())
+			Handle(c);
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			playing = state == PlayState::Playing;
+		}
+		if (playing)
+			Step();
+	}
+}
+
+void ClipPlayer::Handle(const Commands &c)
+{
+	PlayState was;
+	int64_t clipStart;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		was = state;
+	}
+	if (c.open)
+		Open();
+	if (!decoder.IsOpen())
+		return;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		clipStart = start;
+	}
+
+	if (c.stop) {
+		SetIdle(PlayState::Stopped, clipStart);
+		cb.stopped();
+		Prime(clipStart);
+	} else if (c.restart || (c.open && was == PlayState::Playing)) {
+		StartFrom(clipStart);
+	} else if ((c.prime || c.open) && was != PlayState::Paused) {
+		Prime(clipStart);
+	}
+
+	if (c.pause && *c.pause) {
+		std::lock_guard<std::mutex> lock(mutex);
+		if (state == PlayState::Playing) {
+			anchorPos = PositionLocked();
+			state = PlayState::Paused;
+		}
+	}
+
+	if (c.seek) {
+		bool playing;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			playing = state == PlayState::Playing;
+			manualStart = -1;
+		}
+		if (playing) {
+			StartFrom(*c.seek);
+		} else {
+			ShowPicture(*c.seek);
+		}
+	}
+
+	if (c.pause && !*c.pause) {
+		std::unique_lock<std::mutex> lock(mutex);
+		if (state == PlayState::Paused) {
+			if (anchorPos >= start && anchorPos < EndLocked()) {
+				runStart = start;
+				anchorOs = cb.now();
+				state = PlayState::Playing;
+				lock.unlock();
+				cb.started();
+			} else {
+				lock.unlock();
+				StartFrom(clipStart);
+			}
+		} else if (state != PlayState::Playing) {
+			lock.unlock();
+			StartFrom(clipStart);
+		}
+	}
+}
+
+void ClipPlayer::Open()
+{
+	std::string path;
+	bool hw;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		path = params.path;
+		hw = params.hwDecode;
+		info = MediaInfo();
+	}
+	pending.clear();
+	primedAt = -1;
+	decoder.Close();
+	SetIdle(PlayState::None, 0);
+	cb.stopped();
+	if (path.empty())
+		return;
+
+	std::string error;
+	if (!decoder.Open(path, hw, false, error)) {
+		SetIdle(PlayState::Error, 0);
+		cb.error(error);
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		info = decoder.Info();
+		ResolveRange(params, info.durationUs, start, end);
+		anchorPos = start;
+		state = PlayState::Stopped;
+	}
+	cb.opened(decoder.Info());
+}
+
+/* Gets the clip ready so that the next start is immediate. */
+void ClipPlayer::Prime(int64_t us)
+{
+	if (primedAt == us)
+		return;
+	pending.clear();
+	decoder.SeekExact(us);
+	lastEnd = us;
+	Fetch();
+	primedAt = us;
+}
+
+void ClipPlayer::StartFrom(int64_t us)
+{
+	Prime(us);
+	primedAt = -1;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		manualStart = -1;
+		runStart = start;
+		anchorPos = us;
+		anchorOs = cb.now() + kLeadNs;
+		state = PlayState::Playing;
+	}
+	cb.started();
+}
+
+void ClipPlayer::ShowPicture(int64_t us)
+{
+	SetIdle(PlayState::Paused, us);
+	Prime(us);
+	primedAt = -1;
+	if (!decoder.Info().hasVideo)
+		return;
+	/* the sound that comes before the picture stays queued */
+	for (size_t i = 0; i < 64; i++) {
+		if (i >= pending.size() && !Fetch())
+			return;
+		if (pending[i].isVideo) {
+			cb.video(pending[i], cb.now(), true);
+			pending.erase(pending.begin() + i);
+			return;
+		}
+	}
+}
+
+void ClipPlayer::SetIdle(PlayState s, int64_t pos)
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	state = s;
+	anchorPos = pos;
+	manualStart = -1;
+}
+
+bool ClipPlayer::Fetch()
+{
+	MediaItem item;
+	if (!decoder.Next(item))
+		return false;
+	lastEnd = std::max(lastEnd, item.isVideo ? item.pts + decoder.Info().frameUs : item.EndUs());
+	pending.push_back(std::move(item));
+	return true;
+}
+
+/* false when a command arrives first */
+bool ClipPlayer::WaitUntil(uint64_t os)
+{
+	std::unique_lock<std::mutex> lock(mutex);
+	for (;;) {
+		if (quit || commands.Any())
+			return false;
+		const uint64_t now = cb.now();
+		if (now >= os)
+			return true;
+		cond.wait_for(lock, std::chrono::nanoseconds(os - now));
+	}
+}
+
+void ClipPlayer::Step()
+{
+	const bool more = !pending.empty() || Fetch();
+
+	int64_t clipEnd, clipStart, rangeEnd, pos0;
+	uint64_t os0;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		clipStart = runStart;
+		rangeEnd = end;
+		clipEnd = EndLocked();
+		if (!more && clipEnd == kNoEnd) /* file of unknown duration */
+			clipEnd = rangeEnd = end = lastEnd;
+		pos0 = anchorPos;
+		os0 = anchorOs;
+	}
+	auto osTime = [&](int64_t pos) {
+		return (uint64_t)((int64_t)os0 + (pos - pos0) * 1000);
+	};
+
+	if (!more || pending.front().pts >= clipEnd) {
+		if (WaitUntil(osTime(std::max(clipEnd, pos0))))
+			Finish();
+		return;
+	}
+
+	MediaItem &item = pending.front();
+	uint64_t ts = osTime(item.pts);
+	if (!WaitUntil(ts - kLeadNs))
+		return;
+	const uint64_t now = cb.now();
+	if (now > ts + kMaxLateNs) {
+		std::lock_guard<std::mutex> lock(mutex);
+		anchorOs += now - ts;
+		ts = now;
+	}
+
+	if (item.isVideo) {
+		cb.video(item, ts, false);
+	} else {
+		int64_t fadeIn, fadeOut, mStart, mLen;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			fadeIn = params.SoundIn();
+			fadeOut = params.SoundOut();
+			mStart = manualStart;
+			mLen = manualLen;
+		}
+		const size_t samples = item.Samples();
+		size_t keep = samples;
+		if (item.EndUs() > clipEnd)
+			keep = std::min(samples, (size_t)((clipEnd - item.pts) * item.sampleRate / 1000000));
+		for (size_t i = 0; i < keep; i++) {
+			const int64_t t = item.pts + (int64_t)i * 1000000 / item.sampleRate;
+			double g = FadeGain(t, clipStart, rangeEnd, fadeIn, fadeOut);
+			if (mStart >= 0)
+				g *= std::clamp(1.0 - (double)(t - mStart) / (double)mLen, 0.0, 1.0);
+			if (g < 1.0)
+				for (auto &p : item.planes)
+					p[i] *= (float)g;
+		}
+		for (auto &p : item.planes)
+			p.resize(keep);
+		if (keep)
+			cb.audio(item, ts);
+	}
+	pending.pop_front();
+}
+
+void ClipPlayer::Finish()
+{
+	bool loop;
+	int64_t clipStart, clipEnd;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		loop = params.loop && manualStart < 0;
+		clipStart = start;
+		clipEnd = EndLocked();
+	}
+	if (loop) {
+		primedAt = -1;
+		Prime(clipStart);
+		primedAt = -1;
+		std::lock_guard<std::mutex> lock(mutex);
+		/* keep the cadence: the next round starts where this one ended */
+		anchorOs += (uint64_t)std::max<int64_t>(0, clipEnd - anchorPos) * 1000;
+		anchorPos = clipStart;
+		runStart = clipStart;
+		return;
+	}
+	{
+		/* keep manualStart: the faded picture must not come back */
+		std::lock_guard<std::mutex> lock(mutex);
+		state = PlayState::Ended;
+		anchorPos = clipEnd;
+	}
+	cb.ended();
+	Prime(clipStart);
+}
+
+} // namespace mc
