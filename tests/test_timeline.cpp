@@ -62,6 +62,24 @@ int main()
 	CHECK(r.audioIn == 6 * s && r.fadeIn == 0 && r.fadeOut == 2 * s);
 	r.SetEnd(15 * s); /* both pairs are fitted, each on its own */
 	CHECK(r.audioIn == 3 * s && r.audioOut == 2 * s && r.fadeOut == 2 * s);
+	/* playhead at 10 s in a view of 6 s */
+	TimelineView f;
+	f.duration = 60e6;
+	f.width = 600;
+	f.first = 5e6;
+	f.span = 6e6;
+	f.Follow(10.9e6, 10.97e6, true); /* still in view */
+	CHECK_NEAR(f.first, 5e6, 0);
+	f.Follow(10.97e6, 11.03e6, true); /* runs out of it: next page */
+	CHECK_NEAR(f.first, 11.03e6 - 0.6e6, 1);
+	f.Pan(2000); /* scrolled away while playing: stays */
+	const double away = f.first;
+	f.Follow(11.03e6, 11.06e6, true);
+	CHECK_NEAR(f.first, away, 0);
+	f.Follow(11.06e6, 11.06e6 + 1000, false);
+	CHECK_NEAR(f.first, away, 0);
+	f.Follow(11.06e6, 2e6, true); /* jump: shown */
+	CHECK(f.Shows(2e6));
 	printf("timeline: %d failures\n", fails);
 	return fails;
 }

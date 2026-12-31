@@ -105,6 +105,16 @@ void ClipPlayer::FadeOutAndStop(int64_t durationUs)
 	cond.notify_all();
 }
 
+void ClipPlayer::SetReady(bool ready)
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	if (ready == keepReady)
+		return;
+	keepReady = ready;
+	commands.ready = true;
+	cond.notify_all();
+}
+
 ClipPlayer::Status ClipPlayer::GetStatus() const
 {
 	std::lock_guard<std::mutex> lock(mutex);
@@ -171,14 +181,31 @@ void ClipPlayer::Handle(const Commands &c)
 {
 	PlayState was;
 	int64_t clipStart;
+	bool ready;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		was = state;
+		ready = keepReady;
 	}
 	if (c.open)
 		Open();
-	if (!reader.IsOpen())
-		return;
+	if (!reader.IsOpen()) {
+		if (!released)
+			return;
+		if (ready || c.restart || c.sound || c.seek || (c.pause && !*c.pause)) {
+			if (!Reopen(!c.seek && !c.sound))
+				return;
+		} else {
+			if (c.stop) {
+				std::unique_lock<std::mutex> lock(mutex);
+				clipStart = start;
+				lock.unlock();
+				SetIdle(PlayState::Stopped, clipStart);
+				cb.stopped();
+			}
+			return;
+		}
+	}
 	if (c.sound && !c.open)
 		ChangeSound();
 	{
@@ -189,11 +216,11 @@ void ClipPlayer::Handle(const Commands &c)
 	if (c.stop) {
 		SetIdle(PlayState::Stopped, clipStart);
 		cb.stopped();
-		Prime(clipStart);
+		PrimeIdle(clipStart);
 	} else if (c.restart || (c.open && was == PlayState::Playing)) {
 		StartFrom(clipStart);
 	} else if ((c.prime || c.open) && was != PlayState::Paused) {
-		Prime(clipStart);
+		PrimeIdle(clipStart);
 	}
 
 	if (c.pause && *c.pause) {
@@ -236,6 +263,63 @@ void ClipPlayer::Handle(const Commands &c)
 			StartFrom(clipStart);
 		}
 	}
+	Release();
+}
+
+/* Closes the file if the clip neither plays nor has to be ready. */
+void ClipPlayer::Release()
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (keepReady || state == PlayState::Playing || !reader.IsOpen())
+			return;
+	}
+	pending.clear();
+	primedAt = -1;
+	reader.Close();
+	released = true;
+}
+
+/* Opens a released file as if it had never been closed. */
+bool ClipPlayer::Reopen(bool prime)
+{
+	std::string path, soundPath, error;
+	bool hw;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		path = params.path;
+		soundPath = params.soundPath;
+		hw = params.hwDecode;
+	}
+	if (!reader.Open(path, hw, soundPath, error)) {
+		/* still released: the next start tries again */
+		SetIdle(PlayState::Error, 0);
+		cb.error(error);
+		return false;
+	}
+	released = false;
+	bool failed, paused;
+	int64_t pos;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		failed = state == PlayState::Error;
+		paused = state == PlayState::Paused;
+		info = reader.Info();
+		ResolveRange(params, info.durationUs, start, end);
+		if (failed) {
+			state = PlayState::Stopped;
+			anchorPos = start;
+		}
+		pos = paused ? anchorPos : start;
+	}
+	if (failed)
+		cb.opened(reader.Info());
+	if (prime) {
+		Prime(pos);
+		if (paused)
+			primedAt = -1;
+	}
+	return true;
 }
 
 void ClipPlayer::Open()
@@ -252,6 +336,7 @@ void ClipPlayer::Open()
 	pending.clear();
 	primedAt = -1;
 	reader.Close();
+	released = false;
 	SetIdle(PlayState::None, 0);
 	cb.stopped();
 	if (path.empty())
@@ -317,6 +402,17 @@ void ClipPlayer::Prime(int64_t us)
 	lastEnd = us;
 	Fetch();
 	primedAt = us;
+}
+
+/* The same for a clip that is not about to start, if it is worth it. */
+void ClipPlayer::PrimeIdle(int64_t us)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (!keepReady)
+			return;
+	}
+	Prime(us);
 }
 
 void ClipPlayer::StartFrom(int64_t us)
@@ -482,7 +578,8 @@ void ClipPlayer::Finish()
 		anchorPos = clipEnd;
 	}
 	cb.ended();
-	Prime(clipStart);
+	PrimeIdle(clipStart);
+	Release();
 }
 
 } // namespace mc

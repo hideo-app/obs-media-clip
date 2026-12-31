@@ -498,9 +498,113 @@ static void TestSoundFile(const char *path, const char *sound, const char *audio
 	}
 }
 
+/* clip not kept ready: the file is closed while idle (Windows can rename it
+ * only then), and everything else works the same */
+static void TestRelease(const char *path)
+{
+	const char *moved = "mc_rel_moved.mkv";
+	auto closed = [&]() { return rename(path, moved) == 0 && rename(moved, path) == 0; };
+	Recorder rec;
+	ClipPlayer pl(rec.Callbacks());
+	pl.SetReady(false);
+	ClipParams p;
+	p.path = path;
+	p.startUs = 2500000;
+	p.endUs = 3500000;
+	pl.SetParams(p);
+	Sleep(300);
+	CHECK(closed());
+	CHECK(pl.GetStatus().state == PlayState::Stopped);
+	CHECK(pl.GetStatus().info.width == W && pl.GetStatus().endUs == 3500000);
+
+	auto whole = [&]() {
+		std::lock_guard<std::mutex> l(rec.m);
+		CHECK(rec.ended == 1 && rec.pics.size() == 26 && rec.audio.size() == RATE);
+		CHECK(!rec.pics.empty() && rec.pics[0].n == 62);
+		CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1008, 30);
+	};
+	const uint64_t t0 = Recorder::Now();
+	pl.Restart();
+	Sleep(500);
+	CHECK(!closed());
+	Sleep(900);
+	whole();
+	printf("start of a released clip: %.0f ms\n", (rec.startedAt - t0) / 1e6);
+	CHECK(closed());
+
+	/* ready again before the start, as in the studio mode preview */
+	rec.Clear();
+	pl.SetReady(true);
+	Sleep(250);
+	CHECK(!closed());
+	const uint64_t t1 = Recorder::Now();
+	pl.Restart();
+	Sleep(1300);
+	whole();
+	CHECK_NEAR((rec.startedAt - t1) / 1e6, 0, 30);
+
+	/* released while playing: goes on to the end */
+	rec.Clear();
+	pl.Restart();
+	Sleep(300);
+	pl.SetReady(false);
+	Sleep(1000);
+	whole();
+	CHECK(closed());
+
+	/* paused: same place after a while */
+	rec.Clear();
+	pl.SetReady(true);
+	pl.Restart();
+	Sleep(500);
+	pl.SetPaused(true);
+	Sleep(50);
+	const int64_t at = pl.GetStatus().positionUs;
+	pl.SetReady(false);
+	Sleep(150);
+	CHECK(closed());
+	CHECK(pl.GetStatus().state == PlayState::Paused && pl.GetStatus().positionUs == at);
+	pl.SetReady(true);
+	Sleep(200);
+	rec.Clear();
+	pl.SetPaused(false);
+	Sleep(200);
+	{
+		std::lock_guard<std::mutex> l(rec.m);
+		CHECK(!rec.audio.empty() && !rec.pics.empty());
+		if (!rec.audio.empty())
+			CHECK_NEAR(SampleTime(rec.audio[0]) * 1e6, at, 1000);
+	}
+	pl.SetReady(false);
+	pl.Stop();
+	Sleep(150);
+	CHECK(closed() && pl.GetStatus().state == PlayState::Stopped);
+
+	/* file gone for a while */
+	CHECK(rename(path, moved) == 0);
+	pl.Restart();
+	Sleep(150);
+	CHECK(pl.GetStatus().state == PlayState::Error);
+	CHECK(rename(moved, path) == 0);
+	rec.Clear();
+	pl.Restart();
+	Sleep(1400);
+	whole();
+}
+
 int main(int argc, char **argv)
 {
 	av_log_set_level(AV_LOG_ERROR);
+	if (argc > 1 && strcmp(argv[1], "release") == 0) {
+		if (!MakeFile("mc_rel_av.mkv", true)) {
+			printf("cannot create the test files\n");
+			return 1;
+		}
+		TestRelease("mc_rel_av.mkv");
+		remove("mc_rel_av.mkv");
+		printf("release: %d failures\n", fails);
+		return fails;
+	}
 	if (argc > 1 && strcmp(argv[1], "sound") == 0) {
 		if (!MakeFile("mc_snd_av.mkv", true) || !MakeFile("mc_snd_a.mka", false) ||
 		    !MakeFile("mc_snd_new.mka", false, 5, true)) {

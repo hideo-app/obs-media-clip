@@ -426,12 +426,14 @@ protected:
 		if (!e->spontaneous()) {
 			pollTimer->stop();
 			clip->Player().SetPaused(true);
+			clip->Player().SetReady(false);
 			SetEmbedded(false);
 		}
 		QWidget::hideEvent(e);
 	}
 	void showEvent(QShowEvent *e) override
 	{
+		clip->Player().SetReady(true);
 		pollTimer->start(33);
 		QWidget::showEvent(e);
 	}

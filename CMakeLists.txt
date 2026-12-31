@@ -189,7 +189,8 @@ if(MC_BUILD_TESTS)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${OBS_BIN_DIR}")
     endforeach()
     add_test(NAME sound COMMAND test_media sound)
-    set_tests_properties(sound PROPERTIES TIMEOUT 60
+    add_test(NAME release COMMAND test_media release)
+    set_tests_properties(sound release PROPERTIES TIMEOUT 60
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${OBS_BIN_DIR}")
 endif()
 

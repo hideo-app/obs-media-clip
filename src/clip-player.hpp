@@ -52,6 +52,10 @@ public:
 	/* Shows the picture at a file position; keeps playing if it was. */
 	void Seek(int64_t us);
 	void FadeOutAndStop(int64_t durationUs);
+	/* Ready (default): the next start is immediate, at the cost of an open
+	 * decoder. Otherwise the file is closed whenever the clip is not playing,
+	 * and opened again when needed; state, position and info stay. */
+	void SetReady(bool ready);
 
 	struct Status {
 		PlayState state = PlayState::None;
@@ -71,9 +75,10 @@ private:
 		bool restart = false;
 		bool stop = false;
 		bool wake = false;
+		bool ready = false; /* SetReady() called */
 		std::optional<bool> pause;
 		std::optional<int64_t> seek;
-		bool Any() const { return open || sound || prime || restart || stop || wake || pause || seek; }
+		bool Any() const { return open || sound || prime || restart || stop || wake || ready || pause || seek; }
 	};
 
 	void Run();
@@ -81,6 +86,9 @@ private:
 	void Step();
 	void Open();
 	void ChangeSound();
+	bool Reopen(bool prime);
+	void Release();
+	void PrimeIdle(int64_t us);
 	void Prime(int64_t us);
 	void StartFrom(int64_t us);
 	void ShowPicture(int64_t us);
@@ -106,6 +114,7 @@ private:
 	uint64_t anchorOs = 0; /* playing: file position anchorPos at time anchorOs */
 	int64_t anchorPos = 0; /* otherwise: current position */
 	int64_t manualStart = -1, manualLen = 0; /* fade out and stop */
+	bool keepReady = true;
 	bool quit = false;
 
 	/* player thread only */
@@ -113,6 +122,7 @@ private:
 	std::deque<MediaItem> pending;
 	int64_t primedAt = -1; /* pending holds the clip from this position */
 	int64_t lastEnd = 0;
+	bool released = false; /* closed by Release() */
 
 	std::thread thread;
 };

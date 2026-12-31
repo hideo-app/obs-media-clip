@@ -104,6 +104,15 @@ struct TimelineView {
 			first = t - span * 0.1;
 		Clamp();
 	}
+	bool Shows(double t) const { return t >= first && t <= first + span; }
+	/* The playhead moved. While playing the view goes along only if it was
+	 * showing it: who scrolled elsewhere stays there. A jump (play from the
+	 * start, a point typed in) is always shown. */
+	void Follow(double from, double to, bool playing)
+	{
+		if (std::fabs(to - from) > 500000 || (playing && Shows(from)))
+			Reveal(to);
+	}
 	void Clamp() { first = std::clamp(first, 0.0, std::max(0.0, duration - span)); }
 
 	/* Round step for the ruler, at least minPixels apart. */

@@ -26,7 +26,7 @@ public:
 	std::function<void(int64_t)> onSeek;
 
 	void Reset();
-	void SetPlayhead(int64_t us, bool follow);
+	void SetPlayhead(int64_t us, bool playing);
 	void SetPeaks(std::vector<float> peaks, int64_t binUs);
 	bool Dragging() const { return drag != mc::Handle::None; }
 

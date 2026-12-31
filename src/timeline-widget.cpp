@@ -56,13 +56,13 @@ void TimelineWidget::Reset()
 	update();
 }
 
-void TimelineWidget::SetPlayhead(int64_t us, bool follow)
+void TimelineWidget::SetPlayhead(int64_t us, bool playing)
 {
 	if (us == playhead)
 		return;
+	if (!Dragging() && !panning)
+		view.Follow((double)playhead, (double)us, playing);
 	playhead = us;
-	if (follow && !Dragging() && !panning)
-		view.Reveal((double)us);
 	update();
 }
 

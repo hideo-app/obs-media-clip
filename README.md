@@ -48,6 +48,7 @@ The second and third buttons play the clip from its start and its last seconds,
 as they will be on air. Looking for a point never moves the clip on air. As
 with every OBS source the changes are live, and *Cancel* reverts them: a new
 start point is used from the next start, end and fades at once.
+While playing, the timeline follows the playhead until you scroll away from it.
 While paused the preview shows the picture without the fade, to choose the
 points more easily.
 
@@ -84,7 +85,9 @@ the right arrow is *Fade out and stop*.
   source shows the keyframe instead.)
 - `clip-reader`: puts together the media file and the file that replaces its sound.
 - `clip-player`: real-time playback thread, independent from OBS. While idle
-  it keeps the first picture decoded, so that the clip starts at once.
+  it keeps the first picture decoded, so that the clip starts at once, but only
+  if the clip is on screen (preview, program, projectors): the others close
+  their file and use next to no memory.
 - `clip-source`: the OBS source. Pictures go through a hidden async source, so
   OBS does the colour conversion on the GPU (HDR and alpha included);
   `data/effects/fade.effect` applies the fade. Sound is faded sample by sample.
@@ -96,6 +99,9 @@ the right arrow is *Fade out and stop*.
 
 ## Known limitations
 
+- A clip that goes on air without having been in the studio mode preview opens
+  its file first: usually less than 0.2 s, up to about 0.6 s if the start point
+  is far from a keyframe. Nothing of the clip is skipped.
 - When a loop restarts, a start point far from a keyframe takes a moment to
   decode: the last picture is held for that time.
 - One clip per source, no playback speed, local files only.

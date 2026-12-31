@@ -27,6 +27,7 @@ public:
 	void Update(obs_data_t *settings);
 	void Activate();
 	void Deactivate();
+	void Show(bool shown);
 	void VideoTick();
 	void VideoRender();
 	uint32_t Width() const;

@@ -197,6 +197,9 @@ ClipSource::ClipSource(obs_data_t *settings, obs_source_t *src) : source(src), e
 		obs_source_media_ended(source);
 	};
 	player = std::make_unique<ClipPlayer>(cb);
+	/* a scene collection can hold many clips: only those on screen (preview,
+	 * program, projectors) are kept ready, see Show() */
+	player->SetReady(editor);
 
 	if (!editor) {
 		hkPlay = obs_hotkey_pair_register_source(
@@ -305,6 +308,12 @@ void ClipSource::Deactivate()
 {
 	if (restartOnActivate && !editor)
 		player->Stop();
+}
+
+void ClipSource::Show(bool shown)
+{
+	if (!editor) /* that one follows its window */
+		player->SetReady(shown);
 }
 
 void ClipSource::FadeOutAndStop()
@@ -554,6 +563,8 @@ bool RegisterClipSource()
 	clip.get_properties = [](void *d) { return d ? ((ClipSource *)d)->Properties() : obs_properties_create(); };
 	clip.activate = [](void *d) { ((ClipSource *)d)->Activate(); };
 	clip.deactivate = [](void *d) { ((ClipSource *)d)->Deactivate(); };
+	clip.show = [](void *d) { ((ClipSource *)d)->Show(true); };
+	clip.hide = [](void *d) { ((ClipSource *)d)->Show(false); };
 	clip.video_tick = [](void *d, float) { ((ClipSource *)d)->VideoTick(); };
 	clip.video_render = [](void *d, gs_effect_t *) { ((ClipSource *)d)->VideoRender(); };
 	clip.get_width = [](void *d) { return ((ClipSource *)d)->Width(); };
