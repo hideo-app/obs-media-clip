@@ -8,7 +8,9 @@
 #include <graphics/matrix4.h>
 #include <util/platform.h>
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 
 #define S_FILE "file"
 #define S_REPLACE "audio_replace"
@@ -294,26 +296,118 @@ void ClipSource::Update(obs_data_t *s)
 	const bool newFile = p.path != player->GetParams().path;
 	player->SetParams(p);
 	/* file chosen while the source is on air */
-	if (newFile && !editor && obs_source_active(source))
+	if (newFile && !editor && onAir)
 		player->Restart();
+}
+
+/* ---- on air or not ------------------------------------------------------- */
+
+/* Clips found in what OBS puts out, looked up at most every 50 ms for all of
+ * them together. Graphics thread only. */
+static std::vector<obs_source_t *> g_output;
+static uint64_t g_outputAt = 0;
+
+static void AddClip(obs_source_t *, obs_source_t *s, void *)
+{
+	const char *id = obs_source_get_id(s);
+	if (id && strcmp(id, MC_SOURCE_ID) == 0)
+		g_output.push_back(s); /* only compared, never used */
+}
+
+static void FindOutput(uint64_t now)
+{
+	g_output.clear();
+	g_outputAt = now;
+	obs_enum_canvases(
+		[](void *, obs_canvas_t *canvas) {
+			if (!(obs_canvas_get_flags(canvas) & ACTIVATE))
+				return true;
+			for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
+				obs_source_t *s = obs_canvas_get_channel(canvas, i);
+				if (!s)
+					continue;
+				AddClip(nullptr, s, nullptr);
+				obs_source_enum_active_tree(s, AddClip, nullptr);
+				obs_source_release(s);
+			}
+			return true;
+		},
+		nullptr);
+}
+
+static bool InOutput(obs_source_t *source)
+{
+	return std::find(g_output.begin(), g_output.end(), source) != g_output.end();
+}
+
+/* OBS loses count of the active sources when an item with a show or hide
+ * transition changes while its scene is changing: a clip would play on unheard
+ * after its scene is gone, or stop on air, or not start the next time. So the
+ * activate / deactivate calls are checked against what is really put out. */
+void ClipSource::CheckOnAir()
+{
+	const uint64_t now = os_gettime_ns();
+	if (now - g_outputAt >= 50000000)
+		FindOutput(now);
+	if (checkedAt == g_outputAt)
+		return;
+	checkedAt = g_outputAt;
+	if (InOutput(source)) {
+		SetOnAir(true);
+		seen = true;
+		missing = 0;
+	} else if (onAir && seen && ++missing >= 5) {
+		/* never seen: kept active by a plugin with an output of its own */
+		stale = true;
+		SetOnAir(false);
+	}
+}
+
+void ClipSource::SetOnAir(bool on)
+{
+	if (on)
+		stale = false;
+	if (on != onAir) {
+		onAir = on;
+		seen = false;
+		missing = 0;
+		if (restartOnActivate) {
+			if (on)
+				player->Restart();
+			else
+				player->Stop();
+		}
+	}
+	UpdateReady();
+}
+
+void ClipSource::UpdateReady()
+{
+	player->SetReady(onAir || (shown && !stale));
 }
 
 void ClipSource::Activate()
 {
-	if (restartOnActivate && !editor)
-		player->Restart();
+	if (!editor)
+		SetOnAir(true);
 }
 
 void ClipSource::Deactivate()
 {
-	if (restartOnActivate && !editor)
-		player->Stop();
+	if (editor)
+		return;
+	FindOutput(os_gettime_ns());
+	if (!InOutput(source))
+		SetOnAir(false);
 }
 
-void ClipSource::Show(bool shown)
+void ClipSource::Show(bool on)
 {
-	if (!editor) /* that one follows its window */
-		player->SetReady(shown);
+	if (editor) /* that one follows its window */
+		return;
+	shown = on;
+	stale = false;
+	UpdateReady();
 }
 
 void ClipSource::FadeOutAndStop()
@@ -346,6 +440,8 @@ void ClipSource::EnumActive(obs_source_enum_proc_t cb, void *param)
 
 void ClipSource::VideoTick()
 {
+	if (!editor)
+		CheckOnAir();
 	const ClipPlayer::Status s = player->GetStatus();
 	/* the editor shows the real picture while looking for a point */
 	gain = editor && s.state == PlayState::Paused ? 1.0f : (float)s.gain;

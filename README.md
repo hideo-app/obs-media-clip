@@ -99,6 +99,10 @@ the right arrow is *Fade out and stop*.
 
 ## Known limitations
 
+- OBS can lose count of the active sources when an item with a show or hide
+  transition changes while its scene is changing (any source, OBS 33.1). The
+  clip looks at the real output, so it stops and starts as it should, but the
+  audio mixer may keep listing it, silent.
 - A clip that goes on air without having been in the studio mode preview opens
   its file first: usually less than 0.2 s, up to about 0.6 s if the start point
   is far from a keyframe. Nothing of the clip is skipped.
@@ -149,7 +153,7 @@ The unit tests cover the fades, the timeline, and the decoder and player on a
 generated file (exact picture and sample after a seek, timing, loop, pause).
 With `-DMC_BUILD_SMOKE=ON` there is also `smoke_obs`, which runs the plugin in
 the real libobs and checks pixels and sound, and `ui_obs`, which uses the editor
-in a portable copy of OBS: see `CMakeLists.txt`.
+and switches scenes in a portable copy of OBS: see `CMakeLists.txt`.
 
 GitHub Actions runs the same build and unit tests on every push. Pushing a tag
 `v<version>` also creates a draft release with the zip.

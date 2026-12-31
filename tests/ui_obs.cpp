@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <string>
 
 #include <windows.h>
 
@@ -137,6 +138,8 @@ static void Press(QWidget *w, QDialogButtonBox::StandardButton b)
 
 static void Test()
 {
+	obs_frontend_set_preview_program_mode(false); /* OBS remembers it */
+	Wait(300);
 	obs_data_t *d = obs_data_create();
 	obs_data_set_string(d, "file", getenv("MC_UI_CLIP"));
 	obs_data_set_double(d, "start", 4.0);
@@ -323,13 +326,113 @@ static void Test()
 	obs_source_release(s);
 }
 
+/* Scenes switched before the transition ends, clips shown and hidden: in the
+ * end only the clip on air may play. */
+static void TestScenes(bool studio)
+{
+	obs_frontend_set_preview_program_mode(studio);
+	obs_frontend_set_transition_duration(600);
+	obs_frontend_source_list transitions = {};
+	obs_frontend_get_transitions(&transitions);
+	for (size_t i = 0; i < transitions.sources.num; i++)
+		if (strcmp(obs_source_get_id(transitions.sources.array[i]), "fade_transition") == 0)
+			obs_frontend_set_current_transition(transitions.sources.array[i]);
+	obs_frontend_source_list_free(&transitions);
+
+	const int N = 3;
+	obs_source_t *clips[N], *scenes[N];
+	obs_sceneitem_t *items[N];
+	for (int i = 0; i < N; i++) {
+		const std::string name = std::string(studio ? "studio " : "scene ") + std::to_string(i);
+		obs_scene_t *scene = obs_scene_create(name.c_str());
+		obs_data_t *d = obs_data_create();
+		obs_data_set_string(d, "file", getenv("MC_UI_CLIP"));
+		obs_data_set_double(d, "fade_in", 0.5);
+		clips[i] = obs_source_create("media_clip_source", ("clip of " + name).c_str(), d, nullptr);
+		obs_data_release(d);
+		items[i] = obs_scene_add(scene, clips[i]);
+		for (bool show : {true, false}) {
+			obs_source_t *t = obs_source_create_private("fade_transition", "item", nullptr);
+			obs_sceneitem_set_transition(items[i], show, t);
+			obs_sceneitem_set_transition_duration(items[i], show, 300);
+			obs_source_release(t);
+		}
+		scenes[i] = obs_scene_get_source(scene);
+	}
+	unsigned seed = 1;
+	auto random = [&seed](int n) {
+		seed = seed * 1103515245 + 12345;
+		return (int)(seed >> 16) % n;
+	};
+	int now = 0, mistakes = 0, onAir = 0;
+	for (int round = 0; round < 10; round++) {
+		std::string log;
+		for (int k = 0; k < 4; k++) {
+			const int what = random(4);
+			if (what == 0) {
+				const int i = random(N);
+				obs_sceneitem_set_visible(items[i], !obs_sceneitem_visible(items[i]));
+				log += " item" + std::to_string(i);
+			} else {
+				now = random(N);
+				if (studio) {
+					obs_frontend_set_current_preview_scene(scenes[now]);
+					obs_frontend_preview_program_trigger_transition();
+				} else {
+					obs_frontend_set_current_scene(scenes[now]);
+				}
+				log += " scene" + std::to_string(now);
+			}
+			const int ms = random(500);
+			log += "+" + std::to_string(ms);
+			Wait(ms);
+		}
+		Wait(1100);
+		/* the scene that is really put out: a copy, in studio mode */
+		obs_source_t *transition = obs_get_output_source(0);
+		obs_source_t *program = obs_transition_get_active_source(transition);
+		obs_source_release(transition);
+		for (int i = 0; i < N; i++) {
+			obs_sceneitem_t *item =
+				obs_scene_find_source(obs_scene_from_source(program), obs_source_get_name(clips[i]));
+			const bool on = item && obs_sceneitem_visible(item);
+			onAir += on;
+			const bool active = obs_source_active(clips[i]);
+			const bool playing = obs_source_media_get_state(clips[i]) == OBS_MEDIA_STATE_PLAYING;
+			if (on != active) /* by OBS, with any source: not our fault */
+				mistakes++;
+			if (on != playing) {
+				printf("%s round %d, clip %d: on air %d, active %d, playing %d after%s\n",
+				       studio ? "studio" : "plain", round, i, on, active, playing, log.c_str());
+				fails++;
+			}
+		}
+		obs_source_release(program);
+	}
+	printf("%s: %d clips on air in 10 rounds, OBS was wrong %d times about what is active\n",
+	       studio ? "studio" : "plain", onAir, mistakes);
+	CHECK(onAir >= 4);
+	for (int i = 0; i < N; i++) {
+		obs_source_release(scenes[i]);
+		obs_source_release(clips[i]);
+	}
+}
+
 static void OnEvent(obs_frontend_event e, void *)
 {
 	if (e != OBS_FRONTEND_EVENT_FINISHED_LOADING)
 		return;
 	QTimer::singleShot(1000, qApp, []() {
 		if (!getenv("MC_UI_SKIP")) /* to compare the leaks of OBS alone */
-			Test();
+		{
+			const char *only = getenv("MC_UI_ONLY");
+			if (!only || strcmp(only, "editor") == 0)
+				Test();
+			if (!only || strcmp(only, "scenes") == 0) {
+				TestScenes(false);
+				TestScenes(true);
+			}
+		}
 		printf("ui: %d failures\n", fails);
 		((QMainWindow *)obs_frontend_get_main_window())->close();
 	});

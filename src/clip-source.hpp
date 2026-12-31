@@ -27,7 +27,7 @@ public:
 	void Update(obs_data_t *settings);
 	void Activate();
 	void Deactivate();
-	void Show(bool shown);
+	void Show(bool on);
 	void VideoTick();
 	void VideoRender();
 	uint32_t Width() const;
@@ -44,6 +44,9 @@ public:
 	static mc::ClipParams ReadParams(obs_data_t *settings);
 
 private:
+	void SetOnAir(bool on);
+	void UpdateReady();
+	void CheckOnAir();
 	void OutputVideo(const mc::MediaItem &item, uint64_t ts, bool still);
 	void OutputAudio(const mc::MediaItem &item, uint64_t ts);
 
@@ -55,6 +58,15 @@ private:
 	std::atomic<bool> clearOnEnd{true};
 	std::atomic<int64_t> fadeOutUs{0};
 	bool restartOnActivate = true;
+
+	/* graphics thread; see CheckOnAir() */
+	bool onAir = false;
+	bool shown = false;
+	bool seen = false;  /* found in the output since it went on air */
+	bool stale = false; /* OBS still counts it as active by mistake */
+	int missing = 0;
+	uint64_t checkedAt = 0;
+
 	const unsigned editorId;
 	bool editor = false;
 	bool queued = false; /* player thread: pictures sent since the last still */
