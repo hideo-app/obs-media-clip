@@ -28,7 +28,7 @@ public:
 		std::function<uint64_t()> now; /* ns, same clock as the timestamps */
 		/* still: picture to hold, the clip is not playing */
 		std::function<void(const MediaItem &, uint64_t ts, bool still)> video;
-		std::function<void(const MediaItem &, uint64_t ts)> audio; /* faded */
+		std::function<void(const MediaItem &, uint64_t ts)> audio; /* faded, with the volume */
 		std::function<void(const MediaInfo &)> opened; /* also after a new sound file */
 		std::function<void(const std::string &)> error;
 		std::function<void()> started;
@@ -41,7 +41,7 @@ public:
 	ClipPlayer(const ClipPlayer &) = delete;
 	ClipPlayer &operator=(const ClipPlayer &) = delete;
 
-	/* Fades, end and loop change on the fly, a new start point from the next
+	/* Volume, fades, end and loop change on the fly, a new start point from the next
 	 * start on; a new file restarts the clip if it is playing, a new sound
 	 * file does not. */
 	void SetParams(const ClipParams &p);
@@ -122,6 +122,7 @@ private:
 	std::deque<MediaItem> pending;
 	int64_t primedAt = -1; /* pending holds the clip from this position */
 	int64_t lastEnd = 0;
+	double volume = -1; /* in use; negative: none yet */
 	bool released = false; /* closed by Release() */
 
 	std::thread thread;

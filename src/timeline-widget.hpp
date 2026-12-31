@@ -22,6 +22,8 @@ public:
 	int64_t playhead = 0;
 	bool audioFades = false; /* show the knobs of the sound */
 
+	float volume = 1.0f;     /* height of the waveform */
+
 	std::function<void(mc::Handle)> onRangeChanged; /* while dragging */
 	std::function<void(int64_t)> onSeek;
 

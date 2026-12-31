@@ -139,7 +139,7 @@ void TimelineWidget::paintEvent(QPaintEvent *)
 			float m = 0;
 			for (size_t i = a; i <= b && i < peaks.size(); i++)
 				m = std::max(m, peaks[i]);
-			const double h = std::min(1.0, (double)m) * half;
+			const double h = std::min(1.0, (double)(m * volume)) * half;
 			p.setPen(x >= sx && x <= ex ? in : out);
 			p.drawLine(QPointF(x, mid - h), QPointF(x, mid + h));
 		}

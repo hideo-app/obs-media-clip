@@ -16,6 +16,9 @@
 
 #define MC_SOURCE_ID "media_clip_source"
 
+/* how the picture fills the canvas */
+enum class Fit { Original, Width, Height };
+
 /* setting: instance used by the clip editor (starts paused, no fades while paused) */
 #define MC_S_EDITOR "editor_preview"
 
@@ -47,6 +50,9 @@ private:
 	void SetOnAir(bool on);
 	void UpdateReady();
 	void CheckOnAir();
+	void ReadCanvas();
+	bool Framed() const;
+	void DrawPicture(uint32_t cx, uint32_t cy);
 	void OutputVideo(const mc::MediaItem &item, uint64_t ts, bool still);
 	void OutputAudio(const mc::MediaItem &item, uint64_t ts);
 
@@ -55,13 +61,16 @@ private:
 	std::unique_ptr<mc::ClipPlayer> player;
 	std::atomic<uint16_t> maxLuminance{0};
 	std::atomic<int> width{0}, height{0};
+	std::atomic<Fit> fit{Fit::Original};
+	std::atomic<bool> blackBackground{false};
+	std::atomic<uint32_t> canvasWidth{0}, canvasHeight{0};
 	std::atomic<bool> clearOnEnd{true};
 	std::atomic<int64_t> fadeOutUs{0};
 	bool restartOnActivate = true;
 
 	/* graphics thread; see CheckOnAir() */
 	bool onAir = false;
-	bool shown = false;
+	std::atomic<bool> shown{false};
 	bool seen = false;  /* found in the output since it went on air */
 	bool stale = false; /* OBS still counts it as active by mistake */
 	int missing = 0;

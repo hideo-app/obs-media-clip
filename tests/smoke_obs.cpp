@@ -34,8 +34,8 @@ struct Pixel {
 	int r = -1, g = -1, b = -1, a = -1;
 };
 
-/* centre pixel, drawn on transparent like in an SDR scene (premultiplied) */
-static Pixel Grab(obs_source_t *s)
+/* a pixel (default: the centre), drawn on transparent like in an SDR scene (premultiplied) */
+static Pixel Grab(obs_source_t *s, int x = -1, int y = -1)
 {
 	Pixel p;
 	obs_enter_graphics();
@@ -60,7 +60,7 @@ static Pixel Grab(obs_source_t *s)
 			uint8_t *data;
 			uint32_t line;
 			if (gs_stagesurface_map(st, &data, &line)) {
-				const uint8_t *c = data + line * (cy / 2) + 4 * (cx / 2);
+				const uint8_t *c = data + line * (y < 0 ? cy / 2 : y) + 4 * (x < 0 ? cx / 2 : x);
 				p.r = c[0];
 				p.g = c[1];
 				p.b = c[2];
@@ -227,6 +227,120 @@ static void TestSound(const char *white, const char *loud)
 	obs_data_release(d);
 }
 
+static bool ResetVideo(uint32_t cx, uint32_t cy)
+{
+	obs_video_info vi = {};
+	vi.graphics_module = "libobs-d3d11";
+	vi.fps_num = 60;
+	vi.fps_den = 1;
+	vi.base_width = vi.output_width = cx;
+	vi.base_height = vi.output_height = cy;
+	vi.output_format = VIDEO_FORMAT_NV12;
+	vi.colorspace = VIDEO_CS_709;
+	vi.range = VIDEO_RANGE_PARTIAL;
+	vi.gpu_conversion = true;
+	vi.scale_type = OBS_SCALE_BICUBIC;
+	const int r = obs_reset_video(&vi);
+	if (r != OBS_VIDEO_SUCCESS)
+		printf("obs_reset_video failed: %d\n", r);
+	return r == OBS_VIDEO_SUCCESS;
+}
+
+/* volume, changed while playing */
+static void TestVolume(const char *white)
+{
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "file", white);
+	obs_data_set_double(d, "volume", 6.0206);
+	obs_source_t *s = obs_source_create("media_clip_source", "volume", d, nullptr);
+	obs_source_add_audio_capture_callback(s, OnAudio, nullptr);
+	obs_set_output_source(0, s);
+	Wait(500);
+	CHECK_NEAR(g_peak, 0.25, 0.01);
+	obs_data_set_double(d, "volume", -6.0206);
+	obs_source_update(s, d);
+	Wait(300);
+	CHECK_NEAR(g_peak, 0.0625, 0.005);
+	CHECK(obs_source_media_get_state(s) == OBS_MEDIA_STATE_PLAYING);
+	obs_set_output_source(0, nullptr);
+	obs_source_remove_audio_capture_callback(s, OnAudio, nullptr);
+	obs_source_release(s);
+	obs_data_release(d);
+}
+
+/* a 640x360 video on canvases of other proportions */
+static void TestFit(const char *white)
+{
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "file", white);
+	obs_source_t *s = obs_source_create("media_clip_source", "fit", d, nullptr);
+	auto set = [&](const char *key, const char *value) {
+		obs_data_set_string(d, key, value);
+		obs_source_update(s, d);
+		Wait(80);
+	};
+	auto is = [s](int x, int y, int level, int alpha) {
+		const Pixel p = Grab(s, x, y);
+		const bool ok = std::abs(p.r - level) <= 2 && std::abs(p.g - level) <= 2 && std::abs(p.a - alpha) <= 2;
+		if (!ok)
+			printf("pixel %d,%d: %d %d %d %d\n", x, y, p.r, p.g, p.b, p.a);
+		return ok;
+	};
+	auto size = [s](uint32_t cx, uint32_t cy) {
+		return obs_source_get_width(s) == cx && obs_source_get_height(s) == cy;
+	};
+
+	CHECK(ResetVideo(1280, 360));
+	set("fit", "height");
+	Wait(300);
+	CHECK(size(1280, 360)); /* also before it plays */
+	CHECK(Grab(s).a <= 0);
+	obs_set_output_source(0, s);
+	Wait(300);
+	CHECK(is(320, 0, 255, 255) && is(959, 359, 255, 255));
+	CHECK(is(319, 180, 0, 0) && is(960, 180, 0, 0));
+	set("background", "black");
+	CHECK(is(319, 180, 0, 255) && is(960, 180, 0, 255) && is(640, 180, 255, 255));
+	set("fit", "width"); /* cut above and below */
+	CHECK(size(1280, 360));
+	CHECK(is(0, 0, 255, 255) && is(1279, 359, 255, 255));
+	set("fit", "original");
+	CHECK(size(640, 360));
+	CHECK(is(0, 0, 255, 255) && is(639, 359, 255, 255));
+
+	/* another canvas while in use */
+	obs_set_output_source(0, nullptr);
+	CHECK(ResetVideo(640, 720));
+	set("fit", "width");
+	obs_set_output_source(0, s);
+	Wait(300);
+	CHECK(size(640, 720));
+	CHECK(is(0, 180, 255, 255) && is(639, 539, 255, 255));
+	CHECK(is(320, 179, 0, 255) && is(320, 540, 0, 255));
+	set("background", "transparent");
+	CHECK(is(320, 179, 0, 0) && is(320, 540, 0, 0));
+	set("fit", "height");
+	CHECK(is(0, 0, 255, 255) && is(639, 719, 255, 255));
+
+	/* the background fades with the picture */
+	obs_data_set_double(d, "fade_in", 0.8);
+	obs_data_set_string(d, "fade_to", "transparent");
+	obs_data_set_string(d, "background", "black");
+	set("fit", "width");
+	obs_source_media_restart(s);
+	Wait(400);
+	CheckLevel(s, "background alpha", Grab(s, 320, 20).a, 255, 0.8);
+	CheckLevel(s, "picture alpha", Grab(s).a, 255, 0.8);
+
+	obs_set_output_source(0, nullptr);
+	Wait(150);
+	CHECK(Grab(s).a <= 0);
+	obs_source_release(s);
+	obs_data_release(d);
+	Wait(100);
+	CHECK(ResetVideo(1280, 720));
+}
+
 /* any other file: must open, play and show a picture (if it has one) */
 static void TestFile(const char *file, bool hw)
 {
@@ -280,22 +394,8 @@ int main(int argc, char **argv)
 		return 2;
 	obs_audio_info ai = {48000, SPEAKERS_STEREO};
 	obs_reset_audio(&ai);
-	obs_video_info vi = {};
-	vi.graphics_module = "libobs-d3d11";
-	vi.fps_num = 60;
-	vi.fps_den = 1;
-	vi.base_width = vi.output_width = 1280;
-	vi.base_height = vi.output_height = 720;
-	vi.output_format = VIDEO_FORMAT_NV12;
-	vi.colorspace = VIDEO_CS_709;
-	vi.range = VIDEO_RANGE_PARTIAL;
-	vi.gpu_conversion = true;
-	vi.scale_type = OBS_SCALE_BICUBIC;
-	const int vr = obs_reset_video(&vi);
-	if (vr != OBS_VIDEO_SUCCESS) {
-		printf("obs_reset_video failed: %d\n", vr);
+	if (!ResetVideo(1280, 720))
 		return 2;
-	}
 	obs_module_t *m = nullptr;
 	CHECK(obs_open_module(&m, argv[1], argv[2]) == MODULE_SUCCESS);
 	CHECK(m && obs_init_module(m));
@@ -307,6 +407,8 @@ int main(int argc, char **argv)
 		}
 	} else {
 		TestPlayback(argv[3]);
+		TestVolume(argv[3]);
+		TestFit(argv[3]);
 		if (argc > 4)
 			TestSound(argv[3], argv[4]);
 	}

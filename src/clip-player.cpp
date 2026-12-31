@@ -5,6 +5,7 @@
 #include "clip-player.hpp"
 
 #include <chrono>
+#include <cmath>
 
 namespace mc {
 
@@ -419,6 +420,7 @@ void ClipPlayer::StartFrom(int64_t us)
 {
 	Prime(us);
 	primedAt = -1;
+	volume = -1;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		manualStart = -1;
@@ -522,23 +524,29 @@ void ClipPlayer::Step()
 		cb.video(item, ts, false);
 	} else {
 		int64_t fadeIn, fadeOut, mStart, mLen;
+		double newVolume;
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			fadeIn = params.SoundIn();
 			fadeOut = params.SoundOut();
 			mStart = manualStart;
 			mLen = manualLen;
+			newVolume = std::pow(10.0, params.volumeDb / 20);
 		}
 		const size_t samples = item.Samples();
 		size_t keep = samples;
 		if (item.EndUs() > clipEnd)
 			keep = std::min(samples, (size_t)((clipEnd - item.pts) * item.sampleRate / 1000000));
+		/* a change is spread over the block: a step would click */
+		const double oldVolume = volume < 0 ? newVolume : volume;
+		volume = newVolume;
 		for (size_t i = 0; i < keep; i++) {
 			const int64_t t = item.pts + (int64_t)i * 1000000 / item.sampleRate;
 			double g = FadeGain(t, clipStart, rangeEnd, fadeIn, fadeOut);
 			if (mStart >= 0)
 				g *= std::clamp(1.0 - (double)(t - mStart) / (double)mLen, 0.0, 1.0);
-			if (g < 1.0)
+			g *= oldVolume + (newVolume - oldVolume) * (double)(i + 1) / (double)keep;
+			if (g != 1.0)
 				for (auto &p : item.planes)
 					p[i] *= (float)g;
 		}

@@ -124,6 +124,7 @@ add_library(media-clip MODULE
     src/plugin-main.cpp
     src/media-decoder.cpp
     src/clip-reader.cpp
+    src/loudness.cpp
     src/clip-player.cpp
     src/clip-source.cpp
     src/timeline-widget.cpp
@@ -172,10 +173,13 @@ add_custom_target(deploy
 option(MC_BUILD_TESTS "Build the unit tests" ON)
 if(MC_BUILD_TESTS)
     enable_testing()
-    foreach(_t fade timeline media)
+    foreach(_t fade timeline media loudness)
         set(_src tests/test_${_t}.cpp)
         if(_t STREQUAL "media")
             list(APPEND _src src/media-decoder.cpp src/clip-reader.cpp src/clip-player.cpp)
+        endif()
+        if(_t STREQUAL "loudness")
+            list(APPEND _src src/media-decoder.cpp src/loudness.cpp)
         endif()
         add_executable(test_${_t} ${_src})
         target_include_directories(test_${_t} PRIVATE src "${FFMPEG_DEPS_DIR}/include")

@@ -10,6 +10,10 @@ before it goes into OBS.
   itself before the end of the clip. The sound can also have its own fades.
 - The sound can come from another file, such as a mix made afterwards, with no
   need to merge it into the video.
+- Volume of the clip, with a button that measures the loudness of the selected
+  part and normalizes it.
+- The video can be fitted to the width or the height of the canvas, on a black or
+  transparent background.
 - All inside the source properties: preview with sound, waveform and a
   timeline to drag start, end and fades.
 - Hotkeys and the OBS media controls, including *Fade out and stop*.
@@ -39,6 +43,7 @@ Open the properties of the source and choose the file. Above the properties:
 | Start / end of the clip | drag the blue handles, or go to a point and press `I` / `O` |
 | Fades | drag the orange dots; double click removes the fade |
 | Audio fades of their own | tick **Separate audio fades**, then drag the green dots |
+| Volume | the **Volume** field, or **Normalize** to have it measured |
 | Zoom, scroll | mouse wheel; Shift + wheel or middle button drag |
 | Play / pause | `Space` |
 | One frame back / forward | `,` / `.` |
@@ -55,16 +60,30 @@ points more easily.
 The preview sound goes to the OBS monitoring device. If *Desktop Audio*
 captures that device the stream hears it: turn **Sound** off in the editor.
 
+**Normalize** measures the integrated loudness (EBU R128) of the part between
+start and end, before the fades, and sets the volume that brings it to -16 LUFS.
+Peaks are kept under -1 dB (sample peak): a clip with peaks much louder than the
+rest stays quieter than that, and the editor says "(peaks)". After changing
+start, end or the audio file, press it again.
+
 Properties:
+- **Picture size**: *As the video* (default), or fitted to the width or the
+  height of the canvas. When fitted, the source is as big as the OBS canvas, the
+  video is scaled in the middle of it with its proportions, and what sticks out
+  is cut. If the source was already resized in the scene, reset its transform
+  (Ctrl+R).
+- **Background** (only when fitted): black or transparent, where the video does
+  not cover the canvas and behind videos with transparency. It fades with the
+  picture.
 - **Replace the audio with another file**: that file is played instead of the
   audio of the video. The two are aligned at the start of the files, not at the
   start point: export the whole track, not only the selected part. Where it is
   shorter than the video there is silence, where it is longer it is cut. If it
   cannot be opened the original audio is used, and the editor says so.
-- When another file is chosen, start and end are reset and the original audio is
-  back; the fades are kept.
-- Files of unknown length have no timeline: start, end (0 = end of the file)
-  and fades are plain fields there.
+- When another file is chosen, start, end and volume are reset and the original
+  audio is back; the fades are kept.
+- Files of unknown length have no timeline: start, end (0 = end of the file),
+  fades and volume are plain fields there.
 - **Restart when the source becomes active** (default): the clip starts when
   its scene goes on air and stops when it leaves. When off, it keeps running.
 - **Show nothing when the clip ends** (default). When off, the last picture
@@ -84,6 +103,7 @@ the right arrow is *Fade out and stop*.
   decodes and drops pictures and samples up to the exact point. (The OBS media
   source shows the keyframe instead.)
 - `clip-reader`: puts together the media file and the file that replaces its sound.
+- `loudness`: loudness meter (ITU-R BS.1770) and the volume to normalize a clip.
 - `clip-player`: real-time playback thread, independent from OBS. While idle
   it keeps the first picture decoded, so that the clip starts at once, but only
   if the clip is on screen (preview, program, projectors): the others close
@@ -108,6 +128,7 @@ the right arrow is *Fade out and stop*.
   is far from a keyframe. Nothing of the clip is skipped.
 - When a loop restarts, a start point far from a keyframe takes a moment to
   decode: the last picture is held for that time.
+- *Picture size* uses the main OBS canvas, also in scenes of additional canvases.
 - One clip per source, no playback speed, local files only.
 - Cover art of audio files is not shown.
 
@@ -149,7 +170,7 @@ ctest -C RelWithDebInfo --test-dir build
 cmake --build build --config RelWithDebInfo --target package_zip
 ```
 
-The unit tests cover the fades, the timeline, and the decoder and player on a
+The unit tests cover the fades, the timeline, the loudness meter, and the decoder and player on a
 generated file (exact picture and sample after a seek, timing, loop, pause).
 With `-DMC_BUILD_SMOKE=ON` there is also `smoke_obs`, which runs the plugin in
 the real libobs and checks pixels and sound, and `ui_obs`, which uses the editor

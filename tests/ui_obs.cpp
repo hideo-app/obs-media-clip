@@ -171,7 +171,7 @@ static void Test()
 	printf("window %dx%d, panel %dx%d\n", w->width(), w->height(), panel->width(), panel->height());
 
 	const auto spins = panel->findChildren<QDoubleSpinBox *>();
-	CHECK(spins.size() == 6);
+	CHECK(spins.size() == 7);
 	CHECK_NEAR(spins[0]->value(), 4, 0);
 	CHECK_NEAR(spins[1]->value(), 15, 0);
 	CHECK_NEAR(spins[2]->value(), 2, 0);
@@ -209,6 +209,36 @@ static void Test()
 	spins[5]->setValue(1.5);
 	CHECK_NEAR(Get(s, "audio_fade_out"), 1.5, 0.001);
 	CHECK_NEAR(Get(s, "fade_out"), 3, 0.05);
+	/* volume, by hand and measured; one more change stops the measure */
+	QPushButton *normalize = nullptr;
+	for (QPushButton *b : panel->findChildren<QPushButton *>())
+		if (b->text() == "Normalize")
+			normalize = b;
+	CHECK(normalize && normalize->isEnabled() && spins[6]->isEnabled());
+	spins[6]->setValue(-20);
+	CHECK_NEAR(Get(s, "volume"), -20, 0.001);
+	auto measure = [&]() {
+		normalize->click();
+		for (int i = 0; i < 100 && normalize->text() != "Normalize"; i++)
+			Wait(50);
+		CHECK(normalize->text() == "Normalize");
+		CHECK_NEAR(Get(s, "volume"), spins[6]->value(), 0.001);
+		for (QLabel *l : panel->findChildren<QLabel *>())
+			if (l->text().contains("LUFS"))
+				printf("%s, volume %.1f dB\n", l->text().toUtf8().constData(), spins[6]->value());
+	};
+	measure();
+	const double volume = Get(s, "volume");
+	CHECK(volume != -20 && volume > -60);
+	measure(); /* the volume in use does not count */
+	CHECK_NEAR(Get(s, "volume"), volume, 0.001);
+	auto measured = [panel]() {
+		for (QLabel *l : panel->findChildren<QLabel *>())
+			if (l->text().contains("LUFS"))
+				return true;
+		return false;
+	};
+	CHECK(measured());
 	const int64_t t0 = obs_source_media_get_time(s);
 	Wait(700);
 	CHECK(obs_source_media_get_state(s) == OBS_MEDIA_STATE_PLAYING);
@@ -226,6 +256,25 @@ static void Test()
 	CHECK(w->findChildren<QWidget *>("mediaClipEditor").size() == 1);
 	CHECK(!HasEditButton(w));
 	CHECK_NEAR(spins[0]->value(), 6, 0.05);
+
+	/* the background is asked only if the picture can leave some canvas free */
+	auto shows = [w](const char *text) {
+		for (QLabel *l : w->findChildren<QLabel *>())
+			if (l->isVisible() && l->text().startsWith(text))
+				return true;
+		return false;
+	};
+	CHECK(shows("Picture size") && !shows("Background"));
+	d = obs_data_create();
+	obs_data_set_string(d, "fit", "height");
+	obs_source_update(s, d);
+	obs_data_release(d);
+	obs_source_update_properties(s);
+	Wait(400);
+	CHECK(shows("Background"));
+	obs_video_info canvas = {};
+	obs_get_video_info(&canvas);
+	CHECK(obs_source_get_width(s) == canvas.base_width && obs_source_get_height(s) == canvas.base_height);
 
 	/* sound from another file: a tick shows its field; missing, then found */
 	auto label = [w](const char *text) {
@@ -256,6 +305,8 @@ static void Test()
 		CHECK_NEAR(spins[0]->value(), 6, 0.05);
 		CHECK(obs_source_media_get_state(s) == OBS_MEDIA_STATE_PLAYING);
 	}
+	CHECK(!measured());
+	CHECK_NEAR(Get(s, "volume"), volume, 0.001);
 	Shot(w, "ui4.png");
 
 	/* another file: the points and the sound are reset, the fades stay */
@@ -268,6 +319,7 @@ static void Test()
 	CHECK_NEAR(spins[1]->value(), 6, 0.1);
 	CHECK_NEAR(Get(s, "start"), 0, 0);
 	CHECK_NEAR(Get(s, "end"), 0, 0);
+	CHECK_NEAR(Get(s, "volume"), 0, 0);
 	d = obs_source_get_settings(s);
 	CHECK(!obs_data_get_bool(d, "audio_replace"));
 	obs_data_release(d);
@@ -292,6 +344,7 @@ static void Test()
 	CHECK_NEAR(Get(s, "start"), 4, 0);
 	CHECK_NEAR(Get(s, "end"), 15, 0);
 	CHECK_NEAR(Get(s, "fade_out"), 0, 0);
+	CHECK_NEAR(Get(s, "volume"), 0, 0);
 	CHECK_NEAR(Get(s, "audio_fade_in"), 0, 0);
 
 	/* opened again, OK right after a change */

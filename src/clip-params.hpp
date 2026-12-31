@@ -27,6 +27,7 @@ struct ClipParams {
 	bool audioFades = false;
 	int64_t audioInUs = 0;
 	int64_t audioOutUs = 0;
+	double volumeDb = 0;
 
 	int64_t SoundIn() const { return audioFades ? audioInUs : fadeInUs; }
 	int64_t SoundOut() const { return audioFades ? audioOutUs : fadeOutUs; }

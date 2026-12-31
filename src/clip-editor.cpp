@@ -4,6 +4,7 @@
 
 #include "clip-editor.hpp"
 #include "clip-source.hpp"
+#include "loudness.hpp"
 #include "timeline-widget.hpp"
 
 #include <obs-frontend-api.h>
@@ -22,6 +23,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QScreen>
 #include <QShortcut>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -344,18 +346,44 @@ public:
 				Range().SetAudioOut(Range().fadeOut);
 			}
 			Edited();
+			GrowWindow();
 		});
 		audioFields = new QWidget(this);
 		auto *audioRow = new QHBoxLayout(audioFields);
 		audioRow->setContentsMargins(0, 0, 0, 0);
+		volume = new QDoubleSpinBox(this);
+		volume->setDecimals(1);
+		volume->setRange(kMinVolumeDb, kMaxVolumeDb);
+		volume->setSingleStep(0.5);
+		volume->setSuffix(" dB");
+		volume->setKeyboardTracking(false);
+		volume->setEnabled(false);
+		volume->setToolTip(T_("Volume.Tip"));
+		connect(volume, &QDoubleSpinBox::valueChanged, this, [this](double v) {
+			if (loading)
+				return;
+			params.volumeDb = v;
+			measured->clear();
+			Edited();
+		});
+		normalize = button("Editor.Normalize", "Editor.Normalize.Tip", [this]() { Normalize(); });
+		normalize->setEnabled(false);
+		measured = new QLabel(this);
+		measured->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		auto *volumeRow = new QHBoxLayout;
+		auto *volumeLabel = new QLabel(T_("Volume"), this);
+		volumeLabel->setBuddy(volume);
+		volumeRow->addWidget(volumeLabel);
+		volumeRow->addWidget(volume);
+		volumeRow->addWidget(normalize);
+		volumeRow->addSpacing(6);
+		volumeRow->addWidget(measured, 1);
+
 		field(audioRow, "AudioFadeIn", audioIn);
 		field(audioRow, "AudioFadeOut", audioOut);
+		audioRow->addStretch(1);
 		audioFields->setVisible(false);
-		auto *soundRow = new QHBoxLayout;
-		soundRow->addWidget(separate);
-		soundRow->addSpacing(6);
-		soundRow->addWidget(audioFields);
-		soundRow->addStretch();
+		volumeRow->addWidget(separate);
 
 		soundWarning = new QLabel(T_("Editor.CannotOpenAudio"), this);
 		soundWarning->setWordWrap(true);
@@ -367,7 +395,8 @@ public:
 		layout->addWidget(timeline);
 		layout->addLayout(transport);
 		layout->addLayout(values);
-		layout->addLayout(soundRow);
+		layout->addLayout(volumeRow);
+		layout->addWidget(audioFields);
 		layout->addWidget(soundWarning);
 
 		timeline->onSeek = [this](int64_t t) { SeekTo(t); };
@@ -427,6 +456,7 @@ protected:
 			pollTimer->stop();
 			clip->Player().SetPaused(true);
 			clip->Player().SetReady(false);
+			StopMeasuring();
 			SetEmbedded(false);
 		}
 		QWidget::hideEvent(e);
@@ -435,6 +465,7 @@ protected:
 	{
 		clip->Player().SetReady(true);
 		pollTimer->start(33);
+		GrowWindow();
 		QWidget::showEvent(e);
 	}
 
@@ -461,6 +492,71 @@ private:
 		peaks.reset();
 		if (!params.path.empty())
 			peaks = std::make_unique<PeakReader>(params.path, params.soundPath);
+	}
+
+	/* The window may be too short for all the rows. */
+	void GrowWindow()
+	{
+		QTimer::singleShot(0, this, [this]() {
+			const int missing = layout()->totalMinimumSize().height() - height();
+			QWidget *w = window();
+			if (missing > 0 && !w->isMaximized())
+				w->resize(w->width(),
+					  std::max(w->height(), std::min(w->height() + missing,
+									 w->screen()->availableGeometry().height() - 40)));
+		});
+	}
+
+	/* Measures the selected part and sets the volume; again: stops. */
+	void Normalize()
+	{
+		if (loudness) {
+			StopMeasuring();
+			return;
+		}
+		if (!ready || !info.hasAudio)
+			return;
+		loudness = std::make_unique<LoudnessReader>(params.path, params.soundPath, Range().start, Range().end);
+		normalize->setText(T_("Editor.Normalize.Stop"));
+		ShowMeasuring();
+	}
+	void StopMeasuring()
+	{
+		if (!loudness)
+			return;
+		loudness.reset();
+		normalize->setText(T_("Editor.Normalize"));
+		measured->clear();
+	}
+	void ShowMeasuring()
+	{
+		measured->setText(T_("Editor.Measuring").arg((int)(loudness->Progress() * 100)));
+	}
+	void CheckMeasuring()
+	{
+		if (!loudness)
+			return;
+		if (loudness->startUs != Range().start || loudness->endUs != Range().end) {
+			StopMeasuring(); /* another part was selected */
+			return;
+		}
+		if (!loudness->Done()) {
+			ShowMeasuring();
+			return;
+		}
+		const double lufs = loudness->Lufs(), peak = loudness->PeakDb();
+		StopMeasuring();
+		if (lufs == kSilence) {
+			measured->setText(T_("Editor.Silence"));
+			return;
+		}
+		bool limited;
+		params.volumeDb = NormalizeVolume(lufs, peak, limited);
+		Edited();
+		measured->setText(T_(limited ? "Editor.Measured.Peaks" : "Editor.Measured")
+					  .arg(locale().toString(lufs, 'f', 1))
+					  .arg(locale().toString(lufs + params.volumeDb, 'f', 1)));
+		measured->setToolTip(limited ? T_("Editor.Measured.Peaks.Tip") : QString());
 	}
 
 	void UpdateSource()
@@ -490,6 +586,12 @@ private:
 				obs_data_set_double(settings, "end", 0);
 				applyTimer->start();
 			}
+			if (newFile && !params.path.empty() && p.volumeDb != 0 && p.volumeDb == params.volumeDb) {
+				/* nor does the volume: the new file could be much louder */
+				p.volumeDb = 0;
+				obs_data_set_double(settings, "volume", 0);
+				applyTimer->start();
+			}
 			const bool dropSound = newFile && !params.path.empty() && !p.soundPath.empty() &&
 					       p.soundPath == params.soundPath;
 			if (dropSound) {
@@ -504,6 +606,10 @@ private:
 			obs_data_t *s = PreviewSettings(settings);
 			clip->Update(s);
 			obs_data_release(s);
+			if (newFile || newSound) {
+				StopMeasuring();
+				measured->clear();
+			}
 			if (reopen) {
 				ready = false;
 				SetControlsEnabled(false);
@@ -515,7 +621,7 @@ private:
 				if (differs(p.startUs, Range().start) || differs(p.endUs, StoredEnd()) ||
 				    differs(p.fadeInUs, Range().fadeIn) || differs(p.fadeOutUs, Range().fadeOut) ||
 				    differs(p.audioInUs, Range().audioIn) ||
-				    differs(p.audioOutUs, Range().audioOut) || p.audioFades != timeline->audioFades)
+				    differs(p.audioOutUs, Range().audioOut) || p.volumeDb != volume->value() || p.audioFades != timeline->audioFades)
 					LoadRange();
 			}
 			if (newFile || newSound) {
@@ -535,7 +641,8 @@ private:
 		timeline->setEnabled(on);
 		for (QWidget *w : {start, end, fadeIn, fadeOut, audioIn, audioOut})
 			w->setEnabled(on);
-		separate->setEnabled(on && info.hasAudio);
+		for (QWidget *w : std::initializer_list<QWidget *>{separate, volume, normalize})
+			w->setEnabled(on && info.hasAudio);
 	}
 
 	void LoadRange()
@@ -559,7 +666,10 @@ private:
 			info = s.info;
 			SetControlsEnabled(true);
 		}
-		soundWarning->setVisible(!s.info.soundError.empty());
+		if (soundWarning->isHidden() != s.info.soundError.empty()) {
+			soundWarning->setVisible(!s.info.soundError.empty());
+			GrowWindow();
+		}
 		if (!ready) {
 			if (s.state == PlayState::Error)
 				time->setText(T_("Editor.CannotOpen"));
@@ -577,6 +687,7 @@ private:
 			timeline->Reset();
 		}
 
+		CheckMeasuring();
 		const bool playing = s.state == PlayState::Playing;
 		if (playing != showsPause) {
 			showsPause = playing;
@@ -599,6 +710,8 @@ private:
 		if (!src)
 			return;
 		const EditRange &r = Range();
+		if (params.startUs != r.start || params.endUs != StoredEnd())
+			measured->clear(); /* it was about another part */
 		params.startUs = r.start;
 		params.endUs = StoredEnd();
 		params.fadeInUs = r.fadeIn;
@@ -619,6 +732,8 @@ private:
 			set("audio_fade_in", params.audioInUs);
 			set("audio_fade_out", params.audioOutUs);
 		}
+		if (params.volumeDb != 0 || obs_data_has_user_value(s, "volume"))
+			obs_data_set_double(s, "volume", params.volumeDb);
 		lastJson = obs_data_get_json(s);
 		obs_data_release(s);
 		obs_source_release(src);
@@ -641,9 +756,11 @@ private:
 		fadeOut->setValue(r.fadeOut / 1e6);
 		audioIn->setValue(r.audioIn / 1e6);
 		audioOut->setValue(r.audioOut / 1e6);
+		volume->setValue(params.volumeDb);
 		separate->setChecked(params.audioFades);
 		audioFields->setVisible(params.audioFades);
 		timeline->audioFades = params.audioFades;
+		timeline->volume = (float)std::pow(10.0, params.volumeDb / 20);
 		loading = false;
 		length->setText(T_("Editor.Length").arg(FormatTime(r.Length())));
 		timeline->update();
@@ -719,6 +836,7 @@ private:
 	ClipParams params;
 	std::string lastJson;
 	std::unique_ptr<PeakReader> peaks;
+	std::unique_ptr<LoudnessReader> loudness;
 	MediaInfo info;
 	bool ready = false;
 	bool loading = false;
@@ -728,8 +846,9 @@ private:
 	PreviewWidget *preview;
 	TimelineWidget *timeline;
 	QToolButton *play;
-	QLabel *time, *length, *soundWarning;
-	QDoubleSpinBox *start, *end, *fadeIn, *fadeOut, *audioIn, *audioOut;
+	QLabel *time, *length, *soundWarning, *measured;
+	QPushButton *normalize;
+	QDoubleSpinBox *volume, *start, *end, *fadeIn, *fadeOut, *audioIn, *audioOut;
 	QCheckBox *separate;
 	QWidget *audioFields;
 	QTimer *applyTimer, *pollTimer;

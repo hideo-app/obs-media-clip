@@ -4,6 +4,7 @@
 
 #include "clip-source.hpp"
 #include "clip-editor.hpp"
+#include "loudness.hpp"
 
 #include <graphics/matrix4.h>
 #include <util/platform.h>
@@ -22,6 +23,9 @@
 #define S_AUDIO_FADES "audio_fades"
 #define S_AUDIO_IN "audio_fade_in"
 #define S_AUDIO_OUT "audio_fade_out"
+#define S_VOLUME "volume"
+#define S_FIT "fit"
+#define S_BACKGROUND "background"
 #define S_FADE_TO "fade_to"
 #define S_COLOR "fade_color"
 #define S_LOOP "loop"
@@ -244,6 +248,7 @@ ClipSource::ClipSource(obs_data_t *settings, obs_source_t *src) : source(src), e
 			this);
 	}
 
+	ReadCanvas();
 	Update(settings);
 	if (editor)
 		player->Seek(ReadParams(settings).startUs);
@@ -280,6 +285,7 @@ ClipParams ClipSource::ReadParams(obs_data_t *s)
 	p.audioFades = obs_data_get_bool(s, S_AUDIO_FADES);
 	p.audioInUs = ToUs(obs_data_get_double(s, S_AUDIO_IN));
 	p.audioOutUs = ToUs(obs_data_get_double(s, S_AUDIO_OUT));
+	p.volumeDb = std::clamp(obs_data_get_double(s, S_VOLUME), kMinVolumeDb, kMaxVolumeDb);
 	return p;
 }
 
@@ -289,6 +295,9 @@ void ClipSource::Update(obs_data_t *s)
 	const char *to = obs_data_get_string(s, S_FADE_TO);
 	toTransparent = strcmp(to, "transparent") == 0;
 	fadeColor = strcmp(to, "color") == 0 ? (uint32_t)obs_data_get_int(s, S_COLOR) : 0xFF000000;
+	const char *how = obs_data_get_string(s, S_FIT);
+	fit = strcmp(how, "width") == 0 ? Fit::Width : strcmp(how, "height") == 0 ? Fit::Height : Fit::Original;
+	blackBackground = strcmp(obs_data_get_string(s, S_BACKGROUND), "black") == 0;
 	clearOnEnd = obs_data_get_bool(s, S_CLEAR);
 	restartOnActivate = obs_data_get_bool(s, S_RESTART);
 	fadeOutUs = std::max(p.fadeOutUs, p.SoundOut());
@@ -416,14 +425,35 @@ void ClipSource::FadeOutAndStop()
 	player->FadeOutAndStop(d > 0 ? d : 1000000);
 }
 
+/* ---- picture on the canvas ----------------------------------------------- */
+
+void ClipSource::ReadCanvas()
+{
+	obs_video_info v;
+	if (!obs_get_video_info(&v))
+		return;
+	canvasWidth = v.base_width;
+	canvasHeight = v.base_height;
+}
+
+/* The source is as big as the canvas, whatever the size of the video. */
+bool ClipSource::Framed() const
+{
+	return fit != Fit::Original && canvasWidth && canvasHeight;
+}
+
 uint32_t ClipSource::Width() const
 {
+	if (Framed() && width)
+		return canvasWidth;
 	const uint32_t w = obs_source_get_width(child);
 	return w ? w : (uint32_t)width.load();
 }
 
 uint32_t ClipSource::Height() const
 {
+	if (Framed() && height)
+		return canvasHeight;
 	const uint32_t h = obs_source_get_height(child);
 	return h ? h : (uint32_t)height.load();
 }
@@ -440,25 +470,59 @@ void ClipSource::EnumActive(obs_source_enum_proc_t cb, void *param)
 
 void ClipSource::VideoTick()
 {
-	if (!editor)
+	ReadCanvas();
+	if (!editor) {
 		CheckOnAir();
+		if (texrender && !shown && !onAir) {
+			obs_enter_graphics();
+			gs_texrender_destroy(texrender);
+			texrender = nullptr;
+			obs_leave_graphics();
+		}
+	}
 	const ClipPlayer::Status s = player->GetStatus();
 	/* the editor shows the real picture while looking for a point */
 	gain = editor && s.state == PlayState::Paused ? 1.0f : (float)s.gain;
 }
 
+/* The video in an area of the given size: as it is, or scaled to the width or
+ * the height of the area, in the middle. */
+void ClipSource::DrawPicture(uint32_t cx, uint32_t cy)
+{
+	const uint32_t w = obs_source_get_width(child), h = obs_source_get_height(child);
+	if (w == cx && h == cy) {
+		obs_source_video_render(child);
+		return;
+	}
+	const double scale = fit == Fit::Width ? (double)cx / w : (double)cy / h;
+	/* whole pixels, for sharp borders */
+	const double dw = std::max(1.0, std::round(w * scale)), dh = std::max(1.0, std::round(h * scale));
+	gs_matrix_push();
+	gs_matrix_translate3f((float)std::floor((cx - dw) / 2), (float)std::floor((cy - dh) / 2), 0.0f);
+	gs_matrix_scale3f((float)(dw / w), (float)(dh / h), 1.0f);
+	obs_source_video_render(child);
+	gs_matrix_pop();
+}
+
 void ClipSource::VideoRender()
 {
-	const uint32_t cx = obs_source_get_width(child), cy = obs_source_get_height(child);
+	uint32_t cx = obs_source_get_width(child), cy = obs_source_get_height(child);
+	if (!cx || !cy)
+		return;
+	const bool framed = Framed() && g_effect;
+	if (framed) {
+		cx = canvasWidth;
+		cy = canvasHeight;
+	}
 	if (!cx || !cy)
 		return;
 	const float g = gain;
-	if (g >= 1.0f || !g_effect) {
+	if ((g >= 1.0f && !framed) || !g_effect) {
 		obs_source_video_render(child);
 		return;
 	}
 
-	/* 1. the picture, linear light and premultiplied alpha, in the current
+	/* 1. the picture and what is around it, linear light and premultiplied alpha, in the current
 	 * colour space (OBS draws 8-bit formats premultiplied, others not) */
 	const gs_color_space space = gs_get_color_space();
 	if (!texrender)
@@ -467,13 +531,13 @@ void ClipSource::VideoRender()
 	if (!gs_texrender_begin_with_color_space(texrender, cx, cy, space))
 		return;
 	const bool prevLinear = gs_set_linear_srgb(true);
-	vec4 zero;
-	vec4_zero(&zero);
-	gs_clear(GS_CLEAR_COLOR, &zero, 0.0f, 0);
+	vec4 background;
+	vec4_set(&background, 0.0f, 0.0f, 0.0f, framed && blackBackground ? 1.0f : 0.0f);
+	gs_clear(GS_CLEAR_COLOR, &background, 0.0f, 0);
 	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
 	gs_blend_state_push();
 	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-	obs_source_video_render(child);
+	DrawPicture(cx, cy);
 	gs_blend_state_pop();
 	gs_set_linear_srgb(prevLinear);
 	gs_texrender_end(texrender);
@@ -510,6 +574,8 @@ static void Defaults(obs_data_t *s)
 {
 	obs_data_set_default_string(s, S_FADE_TO, "black");
 	obs_data_set_default_int(s, S_COLOR, 0xFF000000);
+	obs_data_set_default_string(s, S_FIT, "original");
+	obs_data_set_default_string(s, S_BACKGROUND, "transparent");
 	obs_data_set_default_bool(s, S_RESTART, true);
 	obs_data_set_default_bool(s, S_CLEAR, true);
 }
@@ -521,6 +587,16 @@ static bool FadeToChanged(obs_properties_t *props, obs_property_t *, obs_data_t 
 	if (obs_property_visible(color) == show)
 		return false;
 	obs_property_set_visible(color, show);
+	return true;
+}
+
+static bool FitChanged(obs_properties_t *props, obs_property_t *, obs_data_t *s)
+{
+	obs_property_t *background = obs_properties_get(props, S_BACKGROUND);
+	const bool show = strcmp(obs_data_get_string(s, S_FIT), "original") != 0;
+	if (obs_property_visible(background) == show)
+		return false;
+	obs_property_set_visible(background, show);
 	return true;
 }
 
@@ -594,7 +670,21 @@ obs_properties_t *ClipSource::Properties()
 		obs_properties_add_bool(props, S_AUDIO_FADES, T_("AudioFades"));
 		seconds(S_AUDIO_IN, T_("AudioFadeIn"), 3600.0);
 		seconds(S_AUDIO_OUT, T_("AudioFadeOut"), 3600.0);
+		p = obs_properties_add_float(props, S_VOLUME, T_("Volume"), kMinVolumeDb, kMaxVolumeDb, 0.1);
+		obs_property_float_set_suffix(p, " dB");
 	}
+
+	p = obs_properties_add_list(props, S_FIT, T_("Fit"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(p, T_("Fit.Original"), "original");
+	obs_property_list_add_string(p, T_("Fit.Width"), "width");
+	obs_property_list_add_string(p, T_("Fit.Height"), "height");
+	obs_property_set_long_description(p, T_("Fit.Tip"));
+	obs_property_set_modified_callback(p, FitChanged);
+	p = obs_properties_add_list(props, S_BACKGROUND, T_("Background"), OBS_COMBO_TYPE_LIST,
+				    OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(p, T_("Background.Transparent"), "transparent");
+	obs_property_list_add_string(p, T_("Background.Black"), "black");
+	obs_property_set_long_description(p, T_("Background.Tip"));
 
 	p = obs_properties_add_list(props, S_FADE_TO, T_("FadeTo"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(p, T_("FadeTo.Black"), "black");
