@@ -41,6 +41,7 @@ void ClipPlayer::SetParams(const ClipParams &p)
 	params = p;
 	if (reopen) {
 		commands.open = true;
+		starting = starting || state == PlayState::Playing;
 		info = MediaInfo(); /* no longer valid */
 	} else {
 		ResolveRange(params, info.durationUs, start, end);
@@ -66,6 +67,8 @@ void ClipPlayer::Restart()
 	commands.pause.reset();
 	commands.seek.reset();
 	commands.restart = true;
+	stopping = false;
+	starting = !params.path.empty();
 	cond.notify_all();
 }
 
@@ -73,17 +76,26 @@ void ClipPlayer::SetPaused(bool paused)
 {
 	std::lock_guard<std::mutex> lock(mutex);
 	commands.pause = paused;
+	if (!paused && state != PlayState::Playing && state != PlayState::Paused)
+		starting = !params.path.empty();
 	cond.notify_all();
 }
 
 void ClipPlayer::Stop()
 {
 	std::lock_guard<std::mutex> lock(mutex);
+	StopLocked();
+	cond.notify_all();
+}
+
+void ClipPlayer::StopLocked()
+{
 	commands.restart = false;
 	commands.pause.reset();
 	commands.seek.reset();
 	commands.stop = true;
-	cond.notify_all();
+	starting = false;
+	stopping = true;
 }
 
 void ClipPlayer::Seek(int64_t us)
@@ -97,8 +109,8 @@ void ClipPlayer::FadeOutAndStop(int64_t durationUs)
 {
 	std::lock_guard<std::mutex> lock(mutex);
 	if (state != PlayState::Playing) {
-		commands.stop = true;
-	} else if (manualStart < 0) {
+		StopLocked();
+	} else if (manualStart < 0 && !tailStart) {
 		manualStart = PositionLocked();
 		manualLen = std::max<int64_t>(1, durationUs);
 		commands.wake = true;
@@ -125,6 +137,9 @@ ClipPlayer::Status ClipPlayer::GetStatus() const
 	s.startUs = state == PlayState::Playing ? runStart : start;
 	s.endUs = end;
 	s.gain = GainLocked(s.positionUs);
+	s.starting = starting;
+	s.stopping = stopping;
+	s.leaving = tailStart != 0;
 	s.info = info;
 	return s;
 }
@@ -171,6 +186,10 @@ void ClipPlayer::Run()
 			Handle(c);
 		{
 			std::lock_guard<std::mutex> lock(mutex);
+			if (!commands.restart && !commands.open && !commands.pause)
+				starting = false;
+			if (!commands.stop)
+				stopping = false;
 			playing = state == PlayState::Playing;
 		}
 		if (playing)
@@ -226,7 +245,7 @@ void ClipPlayer::Handle(const Commands &c)
 
 	if (c.pause && *c.pause) {
 		std::lock_guard<std::mutex> lock(mutex);
-		if (state == PlayState::Playing) {
+		if (state == PlayState::Playing && !tailStart) { /* over: nothing to pause */
 			anchorPos = PositionLocked();
 			state = PlayState::Paused;
 		}
@@ -424,6 +443,7 @@ void ClipPlayer::StartFrom(int64_t us)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		manualStart = -1;
+		tailStart = 0;
 		runStart = start;
 		anchorPos = us;
 		anchorOs = cb.now() + kLeadNs;
@@ -457,6 +477,7 @@ void ClipPlayer::SetIdle(PlayState s, int64_t pos)
 	state = s;
 	anchorPos = pos;
 	manualStart = -1;
+	tailStart = 0;
 }
 
 bool ClipPlayer::Fetch()
@@ -513,6 +534,11 @@ void ClipPlayer::Step()
 	uint64_t ts = osTime(item.pts);
 	if (!WaitUntil(ts - kLeadNs))
 		return;
+	{
+		/* the end was moved on during the tail */
+		std::lock_guard<std::mutex> lock(mutex);
+		tailStart = 0;
+	}
 	const uint64_t now = cb.now();
 	if (now > ts + kMaxLateNs) {
 		std::lock_guard<std::mutex> lock(mutex);
@@ -562,12 +588,22 @@ void ClipPlayer::Finish()
 {
 	bool loop;
 	int64_t clipStart, clipEnd;
+	uint64_t tailEnd = 0;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		loop = params.loop && manualStart < 0;
+		if (!loop && params.tailUs > 0 && info.hasVideo) {
+			if (!tailStart)
+				tailStart = cb.now();
+			tailEnd = tailStart + (uint64_t)params.tailUs * 1000;
+		} else {
+			tailStart = 0;
+		}
 		clipStart = start;
 		clipEnd = EndLocked();
 	}
+	if (tailEnd && !WaitUntil(tailEnd))
+		return; /* a command: back here after it, if it changes nothing */
 	if (loop) {
 		primedAt = -1;
 		Prime(clipStart);
@@ -583,6 +619,7 @@ void ClipPlayer::Finish()
 		/* keep manualStart: the faded picture must not come back */
 		std::lock_guard<std::mutex> lock(mutex);
 		state = PlayState::Ended;
+		tailStart = 0;
 		anchorPos = clipEnd;
 	}
 	cb.ended();

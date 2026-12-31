@@ -194,26 +194,29 @@ if(MC_BUILD_TESTS)
     endforeach()
     add_test(NAME sound COMMAND test_media sound)
     add_test(NAME release COMMAND test_media release)
-    set_tests_properties(sound release PROPERTIES TIMEOUT 60
+    add_test(NAME tail COMMAND test_media tail)
+    set_tests_properties(sound release tail PROPERTIES TIMEOUT 60
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${OBS_BIN_DIR}")
 endif()
 
 # Check of the real plugin inside libobs, without the OBS window (needs a GPU):
 #   smoke_obs <media-clip.dll> <data dir> <white clip> [louder sound file]
 #   smoke_obs <media-clip.dll> <data dir> --files <file>...
+#   smoke_obs <media-clip.dll> <data dir> --background <white 640x360 clip> [other white clips]...
 # run from the bin/64bit folder of OBS
 option(MC_BUILD_SMOKE "Build the libobs smoke test" OFF)
 if(MC_BUILD_SMOKE)
     add_executable(smoke_obs tests/smoke_obs.cpp)
     target_include_directories(smoke_obs PRIVATE "${OBS_GENERATED_DIR}" "${OBS_SRC_DIR}/libobs"
         "${OBS_SRC_DIR}/deps/w32-pthreads")
-    target_link_libraries(smoke_obs PRIVATE "${OBS_IMPORT_DIR}/obs.lib" Qt6::Core Qt6::Gui Qt6::Widgets)
+    target_link_libraries(smoke_obs PRIVATE "${OBS_IMPORT_DIR}/obs.lib" ws2_32 Qt6::Core Qt6::Gui Qt6::Widgets)
     target_compile_definitions(smoke_obs PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
     target_compile_options(smoke_obs PRIVATE /W3 /utf-8 /Zc:__cplusplus /permissive-)
 
     # Test of the editor in the real OBS window: a second plugin, to be put with
     # media-clip in a PORTABLE COPY of OBS (it closes OBS when it is done).
     # Environment: MC_UI_CLIP = a 20 s and MC_UI_CLIP2 = a 6 s video, MC_UI_SOUND = a sound file,
+    # MC_UI_WHITE = a white 4:3 video of at least 5 s,
     # MC_UI_OUT = folder for ui.log and the screenshots
     add_library(ui_obs MODULE tests/ui_obs.cpp)
     target_include_directories(ui_obs PRIVATE "${OBS_GENERATED_DIR}" "${OBS_SRC_DIR}/libobs"

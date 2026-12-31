@@ -52,6 +52,7 @@ private:
 	void CheckOnAir();
 	void ReadCanvas();
 	bool Framed() const;
+	void TickCover(const mc::ClipPlayer::Status &s);
 	void DrawPicture(uint32_t cx, uint32_t cy);
 	void OutputVideo(const mc::MediaItem &item, uint64_t ts, bool still);
 	void OutputAudio(const mc::MediaItem &item, uint64_t ts);
@@ -66,10 +67,20 @@ private:
 	std::atomic<uint32_t> canvasWidth{0}, canvasHeight{0};
 	std::atomic<bool> clearOnEnd{true};
 	std::atomic<int64_t> fadeOutUs{0};
+
+	/* The black frame that fades on its own, with background_fade > 0. */
+	std::atomic<int64_t> backgroundFadeUs{0};
+	std::atomic<int64_t> fadeInUs{0};
+	std::atomic<float> cover{0.0f};      /* opacity of the whole frame */
+	std::atomic<bool> covering{false};   /* there is a frame, even with no picture */
+	std::atomic<bool> entering{false};   /* just gone on air: from zero */
+	std::atomic<bool> softStop{false};   /* stopped with a fade while not playing */
+	uint64_t coverAt = 0;
+
 	bool restartOnActivate = true;
 
 	/* graphics thread; see CheckOnAir() */
-	bool onAir = false;
+	std::atomic<bool> onAir{false};
 	std::atomic<bool> shown{false};
 	bool seen = false;  /* found in the output since it went on air */
 	bool stale = false; /* OBS still counts it as active by mistake */

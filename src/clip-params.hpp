@@ -28,6 +28,9 @@ struct ClipParams {
 	int64_t audioInUs = 0;
 	int64_t audioOutUs = 0;
 	double volumeDb = 0;
+	/* a video that does not loop goes on for this long after its end, on
+	 * its last moment: time for the background to leave */
+	int64_t tailUs = 0;
 
 	int64_t SoundIn() const { return audioFades ? audioInUs : fadeInUs; }
 	int64_t SoundOut() const { return audioFades ? audioOutUs : fadeOutUs; }

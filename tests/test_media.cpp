@@ -592,6 +592,76 @@ static void TestRelease(const char *path)
 	whole();
 }
 
+/* the clip lasts longer than its end, to let the background fade away */
+static void TestTail(const char *path)
+{
+	Recorder rec;
+	ClipPlayer pl(rec.Callbacks());
+	ClipParams p;
+	p.path = path;
+	p.startUs = 2500000;
+	p.endUs = 3100000;
+	p.fadeOutUs = 200000;
+	p.tailUs = 500000;
+	pl.SetParams(p);
+	Sleep(400);
+	auto is = [&pl](PlayState s, bool leaving) {
+		const ClipPlayer::Status st = pl.GetStatus();
+		return st.state == s && st.leaving == leaving;
+	};
+	pl.Restart();
+	CHECK(pl.GetStatus().starting);
+	Sleep(300);
+	CHECK(is(PlayState::Playing, false) && !pl.GetStatus().starting);
+	Sleep(550); /* 0.85 */
+	CHECK(is(PlayState::Playing, true) && rec.ended == 0);
+	CHECK(pl.GetStatus().positionUs == 3100000);
+	CHECK_NEAR(pl.GetStatus().gain, 0, 0);
+	pl.SetPaused(true); /* nothing left to pause */
+	pl.FadeOutAndStop(300000);
+	Sleep(50);
+	CHECK(is(PlayState::Playing, true));
+	Sleep(400);
+	CHECK(is(PlayState::Ended, false) && rec.ended == 1);
+	CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1108, 30);
+	CHECK(rec.audio.size() == RATE * 6 / 10);
+
+	/* restart and stop during the tail */
+	pl.Restart();
+	Sleep(800);
+	CHECK(is(PlayState::Playing, true));
+	pl.Restart();
+	Sleep(200);
+	CHECK(is(PlayState::Playing, false) && pl.GetStatus().positionUs < 2800000);
+	Sleep(600);
+	CHECK(is(PlayState::Playing, true));
+	pl.Stop();
+	CHECK(pl.GetStatus().stopping);
+	Sleep(50);
+	CHECK(is(PlayState::Stopped, false) && !pl.GetStatus().stopping && rec.ended == 1);
+
+	/* a loop has no tail, until it is faded out */
+	p.loop = true;
+	pl.SetParams(p);
+	pl.Restart();
+	for (int i = 0; i < 28; i++) {
+		Sleep(50);
+		CHECK(is(PlayState::Playing, false));
+	}
+	pl.FadeOutAndStop(100000);
+	Sleep(300);
+	CHECK(is(PlayState::Playing, true) && pl.GetStatus().gain == 0);
+	Sleep(500);
+	CHECK(is(PlayState::Ended, false) && rec.ended == 2);
+
+	/* missing file */
+	p.path = "missing.mkv";
+	pl.SetParams(p);
+	pl.Restart();
+	Sleep(150);
+	CHECK(is(PlayState::Error, false) && !pl.GetStatus().starting);
+}
+
 int main(int argc, char **argv)
 {
 	av_log_set_level(AV_LOG_ERROR);
@@ -603,6 +673,16 @@ int main(int argc, char **argv)
 		TestRelease("mc_rel_av.mkv");
 		remove("mc_rel_av.mkv");
 		printf("release: %d failures\n", fails);
+		return fails;
+	}
+	if (argc > 1 && strcmp(argv[1], "tail") == 0) {
+		if (!MakeFile("mc_tail_av.mkv", true)) {
+			printf("cannot create the test files\n");
+			return 1;
+		}
+		TestTail("mc_tail_av.mkv");
+		remove("mc_tail_av.mkv");
+		printf("tail: %d failures\n", fails);
 		return fails;
 	}
 	if (argc > 1 && strcmp(argv[1], "sound") == 0) {

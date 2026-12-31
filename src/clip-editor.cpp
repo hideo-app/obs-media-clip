@@ -767,6 +767,7 @@ private:
 
 		ClipParams p = params;
 		p.loop = false;
+		p.tailUs = 0;
 		p.startUs = r.start;
 		p.endUs = r.end;
 		p.fadeInUs = r.fadeIn;

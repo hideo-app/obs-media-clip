@@ -26,6 +26,7 @@
 #define S_VOLUME "volume"
 #define S_FIT "fit"
 #define S_BACKGROUND "background"
+#define S_BACKGROUND_FADE "background_fade"
 #define S_FADE_TO "fade_to"
 #define S_COLOR "fade_color"
 #define S_LOOP "loop"
@@ -270,6 +271,16 @@ ClipSource::~ClipSource()
 	obs_leave_graphics();
 }
 
+/* 0 = the background comes and goes with the picture */
+static int64_t BackgroundFade(obs_data_t *s)
+{
+	const char *how = obs_data_get_string(s, S_FIT);
+	if ((strcmp(how, "width") != 0 && strcmp(how, "height") != 0) ||
+	    strcmp(obs_data_get_string(s, S_BACKGROUND), "black") != 0)
+		return 0;
+	return ToUs(obs_data_get_double(s, S_BACKGROUND_FADE));
+}
+
 ClipParams ClipSource::ReadParams(obs_data_t *s)
 {
 	ClipParams p;
@@ -286,6 +297,8 @@ ClipParams ClipSource::ReadParams(obs_data_t *s)
 	p.audioInUs = ToUs(obs_data_get_double(s, S_AUDIO_IN));
 	p.audioOutUs = ToUs(obs_data_get_double(s, S_AUDIO_OUT));
 	p.volumeDb = std::clamp(obs_data_get_double(s, S_VOLUME), kMinVolumeDb, kMaxVolumeDb);
+	if (obs_data_get_bool(s, S_CLEAR) && !obs_data_get_bool(s, MC_S_EDITOR))
+		p.tailUs = BackgroundFade(s);
 	return p;
 }
 
@@ -298,6 +311,8 @@ void ClipSource::Update(obs_data_t *s)
 	const char *how = obs_data_get_string(s, S_FIT);
 	fit = strcmp(how, "width") == 0 ? Fit::Width : strcmp(how, "height") == 0 ? Fit::Height : Fit::Original;
 	blackBackground = strcmp(obs_data_get_string(s, S_BACKGROUND), "black") == 0;
+	backgroundFadeUs = BackgroundFade(s);
+	fadeInUs = p.fadeInUs;
 	clearOnEnd = obs_data_get_bool(s, S_CLEAR);
 	restartOnActivate = obs_data_get_bool(s, S_RESTART);
 	fadeOutUs = std::max(p.fadeOutUs, p.SoundOut());
@@ -378,6 +393,10 @@ void ClipSource::SetOnAir(bool on)
 		stale = false;
 	if (on != onAir) {
 		onAir = on;
+		entering = true;
+		softStop = false;
+		if (backgroundFadeUs > 0)
+			cover = 0.0f; /* even if drawn before the next tick */
 		seen = false;
 		missing = 0;
 		if (restartOnActivate) {
@@ -421,6 +440,8 @@ void ClipSource::Show(bool on)
 
 void ClipSource::FadeOutAndStop()
 {
+	if (player->GetStatus().state != PlayState::Playing)
+		softStop = true;
 	const int64_t d = fadeOutUs;
 	player->FadeOutAndStop(d > 0 ? d : 1000000);
 }
@@ -444,7 +465,7 @@ bool ClipSource::Framed() const
 
 uint32_t ClipSource::Width() const
 {
-	if (Framed() && width)
+	if (Framed() && (width || covering))
 		return canvasWidth;
 	const uint32_t w = obs_source_get_width(child);
 	return w ? w : (uint32_t)width.load();
@@ -452,7 +473,7 @@ uint32_t ClipSource::Width() const
 
 uint32_t ClipSource::Height() const
 {
-	if (Framed() && height)
+	if (Framed() && (height || covering))
 		return canvasHeight;
 	const uint32_t h = obs_source_get_height(child);
 	return h ? h : (uint32_t)height.load();
@@ -483,6 +504,43 @@ void ClipSource::VideoTick()
 	const ClipPlayer::Status s = player->GetStatus();
 	/* the editor shows the real picture while looking for a point */
 	gain = editor && s.state == PlayState::Paused ? 1.0f : (float)s.gain;
+	TickCover(s);
+}
+
+/* With a fade of its own the background does not wait for the pictures, and
+ * leaves after them. Its opacity always moves on from where it is: only going
+ * on air starts it from zero, a restart, a seek or a loop do not. */
+void ClipSource::TickCover(const ClipPlayer::Status &s)
+{
+	const uint64_t now = os_gettime_ns();
+	const int64_t length = backgroundFadeUs;
+	const bool enter = entering.exchange(false);
+	const double step = length > 0 && !enter ? (double)(now - coverAt) / 1e3 / (double)length : 0.0;
+	coverAt = now;
+	if (length <= 0) {
+		/* ready for when the fade is turned on */
+		covering = false;
+		cover = 1.0f;
+		return;
+	}
+	const bool soundOnly = s.info.hasAudio && !s.info.hasVideo;
+	const bool runs = s.state == PlayState::Playing || s.state == PlayState::Paused ||
+			  (s.state == PlayState::Ended && !clearOnEnd);
+	const bool on = !soundOnly && (s.starting || (runs && !s.stopping && !s.leaving));
+	if (on)
+		softStop = false;
+	double a = enter ? 0.0 : cover.load();
+	if (on)
+		a = onAir ? std::min(1.0, a + step) : 1.0;
+	else if (s.leaving || softStop)
+		a = std::max(0.0, a - step);
+	else
+		a = 0.0;
+	/* no picture yet, or no more: only the colour it fades from */
+	if (s.starting || softStop)
+		gain = softStop || fadeInUs > 0 ? 0.0f : 1.0f;
+	cover = (float)a;
+	covering = on || a > 0;
 }
 
 /* The video in an area of the given size: as it is, or scaled to the width or
@@ -507,22 +565,24 @@ void ClipSource::DrawPicture(uint32_t cx, uint32_t cy)
 void ClipSource::VideoRender()
 {
 	uint32_t cx = obs_source_get_width(child), cy = obs_source_get_height(child);
-	if (!cx || !cy)
-		return;
+	const bool picture = cx && cy;
 	const bool framed = Framed() && g_effect;
+	/* a background with its own fade is there also without a picture */
+	const bool covers = framed && backgroundFadeUs > 0;
+	const float alpha = covers ? cover.load() : 1.0f;
+	if (covers ? alpha <= 0.0f : !picture)
+		return;
 	if (framed) {
 		cx = canvasWidth;
 		cy = canvasHeight;
 	}
-	if (!cx || !cy)
-		return;
 	const float g = gain;
 	if ((g >= 1.0f && !framed) || !g_effect) {
 		obs_source_video_render(child);
 		return;
 	}
 
-	/* 1. the picture and what is around it, linear light and premultiplied alpha, in the current
+	/* 1. the picture and its background, linear light and premultiplied alpha, in the current
 	 * colour space (OBS draws 8-bit formats premultiplied, others not) */
 	const gs_color_space space = gs_get_color_space();
 	if (!texrender)
@@ -537,7 +597,8 @@ void ClipSource::VideoRender()
 	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
 	gs_blend_state_push();
 	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-	DrawPicture(cx, cy);
+	if (picture)
+		DrawPicture(cx, cy);
 	gs_blend_state_pop();
 	gs_set_linear_srgb(prevLinear);
 	gs_texrender_end(texrender);
@@ -547,13 +608,14 @@ void ClipSource::VideoRender()
 		return;
 
 	/* 2. the fade */
-	const bool transparent = toTransparent;
+	/* over a background that stays, transparent and black are the same */
+	const bool transparent = toTransparent && !covers;
 	vec4 color;
 	vec4_from_rgba(&color, fadeColor);
 	const float white = space == GS_CS_709_SCRGB ? obs_get_video_sdr_white_level() / 80.0f : 1.0f;
 	gs_effect_set_texture(gs_effect_get_param_by_name(g_effect, "image"), tex);
 	gs_effect_set_float(gs_effect_get_param_by_name(g_effect, "gain"), transparent ? 1.0f : g);
-	gs_effect_set_float(gs_effect_get_param_by_name(g_effect, "fade_alpha"), transparent ? g : 1.0f);
+	gs_effect_set_float(gs_effect_get_param_by_name(g_effect, "fade_alpha"), transparent ? g : alpha);
 	gs_effect_set_val(gs_effect_get_param_by_name(g_effect, "color"), &color, sizeof(float) * 3);
 	gs_effect_set_float(gs_effect_get_param_by_name(g_effect, "white"), white);
 
@@ -594,9 +656,12 @@ static bool FitChanged(obs_properties_t *props, obs_property_t *, obs_data_t *s)
 {
 	obs_property_t *background = obs_properties_get(props, S_BACKGROUND);
 	const bool show = strcmp(obs_data_get_string(s, S_FIT), "original") != 0;
-	if (obs_property_visible(background) == show)
+	obs_property_t *fade = obs_properties_get(props, S_BACKGROUND_FADE);
+	const bool showFade = show && strcmp(obs_data_get_string(s, S_BACKGROUND), "black") == 0;
+	if (obs_property_visible(background) == show && obs_property_visible(fade) == showFade)
 		return false;
 	obs_property_set_visible(background, show);
+	obs_property_set_visible(fade, showFade);
 	return true;
 }
 
@@ -685,6 +750,10 @@ obs_properties_t *ClipSource::Properties()
 	obs_property_list_add_string(p, T_("Background.Transparent"), "transparent");
 	obs_property_list_add_string(p, T_("Background.Black"), "black");
 	obs_property_set_long_description(p, T_("Background.Tip"));
+	obs_property_set_modified_callback(p, FitChanged);
+	p = obs_properties_add_float(props, S_BACKGROUND_FADE, T_("BackgroundFade"), 0.0, 60.0, 0.1);
+	obs_property_float_set_suffix(p, " s");
+	obs_property_set_long_description(p, T_("BackgroundFade.Tip"));
 
 	p = obs_properties_add_list(props, S_FADE_TO, T_("FadeTo"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(p, T_("FadeTo.Black"), "black");

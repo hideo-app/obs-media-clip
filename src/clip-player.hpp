@@ -63,6 +63,9 @@ public:
 		int64_t startUs = 0;
 		int64_t endUs = 0; /* kNoEnd if unknown */
 		double gain = 1.0;
+		bool starting = false; /* told to play, not playing yet: opening the file */
+		bool stopping = false; /* told to stop, not done yet */
+		bool leaving = false;  /* playing the tail */
 		MediaInfo info;
 	};
 	Status GetStatus() const;
@@ -98,6 +101,7 @@ private:
 
 	int64_t PositionLocked() const;
 	int64_t EndLocked() const;
+	void StopLocked();
 	double GainLocked(int64_t pos) const;
 	void SetIdle(PlayState s, int64_t pos);
 
@@ -114,6 +118,8 @@ private:
 	uint64_t anchorOs = 0; /* playing: file position anchorPos at time anchorOs */
 	int64_t anchorPos = 0; /* otherwise: current position */
 	int64_t manualStart = -1, manualLen = 0; /* fade out and stop */
+	uint64_t tailStart = 0; /* playing the tail since then */
+	bool starting = false, stopping = false;
 	bool keepReady = true;
 	bool quit = false;
 

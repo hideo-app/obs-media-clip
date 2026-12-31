@@ -13,6 +13,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QImage>
 #include <QLabel>
@@ -271,7 +272,14 @@ static void Test()
 	obs_data_release(d);
 	obs_source_update_properties(s);
 	Wait(400);
-	CHECK(shows("Background"));
+	CHECK(shows("Background") && !shows("Background fade"));
+	d = obs_data_create();
+	obs_data_set_string(d, "background", "black");
+	obs_source_update(s, d);
+	obs_data_release(d);
+	obs_source_update_properties(s);
+	Wait(300);
+	CHECK(shows("Background fade"));
 	obs_video_info canvas = {};
 	obs_get_video_info(&canvas);
 	CHECK(obs_source_get_width(s) == canvas.base_width && obs_source_get_height(s) == canvas.base_height);
@@ -471,6 +479,173 @@ static void TestScenes(bool studio)
 	}
 }
 
+/* ---- background with its own fade ---- */
+
+struct Pixel {
+	int r = -1, g = -1, b = -1;
+};
+
+/* what OBS puts out, at a point given in parts of the canvas */
+static Pixel Program(double x, double y)
+{
+	Pixel p;
+	obs_video_info vi = {};
+	obs_get_video_info(&vi);
+	const uint32_t cx = vi.base_width, cy = vi.base_height;
+	obs_source_t *out = obs_get_output_source(0);
+	obs_enter_graphics();
+	gs_texrender_t *tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	gs_stagesurf_t *st = gs_stagesurface_create(cx, cy, GS_RGBA);
+	if (gs_texrender_begin_with_color_space(tr, cx, cy, GS_CS_SRGB)) {
+		vec4 zero;
+		vec4_zero(&zero);
+		gs_clear(GS_CLEAR_COLOR, &zero, 0, 0);
+		gs_ortho(0, (float)cx, 0, (float)cy, -100, 100);
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+		obs_source_video_render(out);
+		gs_blend_state_pop();
+		gs_texrender_end(tr);
+		gs_stage_texture(st, gs_texrender_get_texture(tr));
+		uint8_t *data;
+		uint32_t line;
+		if (gs_stagesurface_map(st, &data, &line)) {
+			const uint8_t *c = data + line * (uint32_t)(y * cy) + 4 * (uint32_t)(x * cx);
+			p.r = c[0];
+			p.g = c[1];
+			p.b = c[2];
+			gs_stagesurface_unmap(st);
+		}
+	}
+	gs_stagesurface_destroy(st);
+	gs_texrender_destroy(tr);
+	obs_leave_graphics();
+	obs_source_release(out);
+	return p;
+}
+
+static void TestBackground()
+{
+	obs_frontend_set_preview_program_mode(false);
+	obs_frontend_set_transition_duration(1450);
+	obs_source_t *scenes[4];
+	for (int i = 0; i < 4; i++) {
+		scenes[i] = obs_scene_get_source(obs_scene_create((std::string("background ") + "ABCD"[i]).c_str()));
+		obs_data_t *d = obs_data_create();
+		obs_data_set_int(d, "color", i == 3 ? 0xFF00FF00 : 0xFF400000);
+		obs_data_set_int(d, "width", 4096);
+		obs_data_set_int(d, "height", 4096);
+		obs_source_t *card = obs_source_create("color_source", ("card " + std::to_string(i)).c_str(), d, nullptr);
+		CHECK(card != nullptr);
+		obs_scene_add(obs_scene_from_source(scenes[i]), card);
+		obs_source_release(card);
+		obs_data_release(d);
+	}
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "file", getenv("MC_UI_WHITE")); /* 4:3 */
+	obs_data_set_double(d, "start", 1.0);
+	obs_data_set_double(d, "fade_in", 0.3);
+	obs_data_set_string(d, "fit", "height");
+	obs_data_set_string(d, "background", "black");
+	obs_data_set_double(d, "background_fade", 0.6);
+	obs_source_t *clip = obs_source_create("media_clip_source", "background clip", d, nullptr);
+	obs_data_release(d);
+	obs_sceneitem_t *item = obs_scene_add(obs_scene_from_source(scenes[3]), clip);
+	obs_sceneitem_set_visible(item, false);
+
+	auto side = [](int g) {
+		const Pixel p = Program(0.03, 0.5);
+		const bool ok = p.r <= 3 && p.b <= 3 && std::abs(p.g - g) <= 3;
+		if (!ok)
+			printf("side: %d %d %d instead of green %d\n", p.r, p.g, p.b, g);
+		return ok;
+	};
+	auto on = [&]() {
+		const Pixel p = Program(0.5, 0.5);
+		if (p.r < 250 || p.g < 250)
+			printf("middle: %d %d %d instead of white\n", p.r, p.g, p.b);
+		return p.r >= 250 && p.g >= 250;
+	};
+
+	/* scenes changed while they are still changing, then the clip */
+	const int gaps[][4] = {{300, 300, 300, 400}, {500, 400, 300, 0}, {350, 500, 450, 1000}, {300, 300, 500, 1600}};
+	for (const auto &gap : gaps) {
+		obs_sceneitem_set_visible(item, false);
+		for (int i = 0; i < 4; i++) {
+			obs_frontend_set_current_scene(scenes[i]);
+			Wait(gap[i]);
+		}
+		obs_sceneitem_set_visible(item, true);
+		QElapsedTimer t;
+		t.start();
+		Wait(200);
+		CHECK(obs_source_media_get_state(clip) == OBS_MEDIA_STATE_PLAYING);
+		CHECK_NEAR(obs_source_media_get_time(clip), t.elapsed() - 40, 80);
+		if (gap[3] >= 1600) { /* the scene is still: half way in */
+			Wait(100);
+			const Pixel p = Program(0.03, 0.5);
+			printf("half way in: %d %d %d\n", p.r, p.g, p.b);
+			CHECK(p.g > 150 && p.g < 215 && p.r <= 3);
+		}
+		Wait(1700);
+		CHECK(side(0) && on());
+		CHECK_NEAR(obs_source_media_get_time(clip), t.elapsed() - 40, 80);
+	}
+
+	/* hidden at once, shown again: from zero */
+	obs_sceneitem_set_visible(item, false);
+	Wait(100);
+	CHECK(side(255));
+	for (int i = 0; i < 8; i++) {
+		obs_sceneitem_set_visible(item, i % 2 == 0);
+		Wait(20 + i * 10);
+	}
+	obs_sceneitem_set_visible(item, true);
+	Wait(60);
+	CHECK(Program(0.03, 0.5).g > 225);
+	Wait(840);
+	CHECK(side(0) && on());
+
+	/* a hide transition: the clip goes on as it is until it is over */
+	obs_source_t *hide = obs_source_create_private("fade_transition", "hide", nullptr);
+	obs_sceneitem_set_transition(item, false, hide);
+	obs_sceneitem_set_transition_duration(item, false, 700);
+	obs_source_release(hide);
+	const int64_t before = obs_source_media_get_time(clip);
+	obs_sceneitem_set_visible(item, false);
+	int last = 0;
+	for (int i = 0; i < 5; i++) {
+		Wait(100);
+		const Pixel p = Program(0.03, 0.5);
+		CHECK(p.g >= last && p.r <= 3); /* uncovered bit by bit */
+		last = p.g;
+	}
+	CHECK(last > 80 && last < 253);
+	CHECK(obs_source_media_get_state(clip) == OBS_MEDIA_STATE_PLAYING);
+	CHECK_NEAR(obs_source_media_get_time(clip) - before, 500, 120);
+	Wait(500);
+	CHECK(side(255));
+	CHECK(obs_source_media_get_state(clip) == OBS_MEDIA_STATE_STOPPED);
+	obs_sceneitem_set_visible(item, true);
+	Wait(300);
+	const Pixel p = Program(0.03, 0.5);
+	CHECK(p.g > 150 && p.g < 215);
+
+	/* scene left half way in, then back */
+	obs_frontend_set_current_scene(scenes[0]);
+	Wait(1800);
+	CHECK(obs_source_media_get_state(clip) == OBS_MEDIA_STATE_STOPPED);
+	obs_frontend_set_current_scene(scenes[3]);
+	Wait(1800);
+	CHECK(side(0) && on());
+
+	obs_frontend_set_current_scene(scenes[0]);
+	Wait(1600);
+	obs_source_release(clip);
+	for (obs_source_t *s : scenes)
+		obs_source_release(s);
+}
+
 static void OnEvent(obs_frontend_event e, void *)
 {
 	if (e != OBS_FRONTEND_EVENT_FINISHED_LOADING)
@@ -481,6 +656,8 @@ static void OnEvent(obs_frontend_event e, void *)
 			const char *only = getenv("MC_UI_ONLY");
 			if (!only || strcmp(only, "editor") == 0)
 				Test();
+			if (!only || strcmp(only, "background") == 0)
+				TestBackground();
 			if (!only || strcmp(only, "scenes") == 0) {
 				TestScenes(false);
 				TestScenes(true);

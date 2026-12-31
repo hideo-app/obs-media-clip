@@ -14,6 +14,8 @@ before it goes into OBS.
   part and normalizes it.
 - The video can be fitted to the width or the height of the canvas, on a black or
   transparent background.
+- The black background can cover what is below gradually when the clip goes on
+  air, and uncover it after the clip: no black source needed under it.
 - All inside the source properties: preview with sound, waveform and a
   timeline to drag start, end and fades.
 - Hotkeys and the OBS media controls, including *Fade out and stop*.
@@ -74,7 +76,8 @@ Properties:
   (Ctrl+R).
 - **Background** (only when fitted): black or transparent, where the video does
   not cover the canvas and behind videos with transparency. It fades with the
-  picture.
+  picture, unless it has a fade of its own:
+- **Background fade** (only with a black background; 0 = off, default): see below.
 - **Replace the audio with another file**: that file is played instead of the
   audio of the video. The two are aligned at the start of the files, not at the
   start point: export the whole track, not only the selected part. Where it is
@@ -89,6 +92,30 @@ Properties:
 - **Show nothing when the clip ends** (default). When off, the last picture
   stays (black, if there is a fade out to black).
 - **Loop**: the fades are applied at every round.
+
+### Background fade
+
+For a clip that is shown over something else, such as a graphic card:
+
+- **In**: when the source goes on air the whole frame goes from transparent to
+  opaque in the given time, even if the file is still being opened. The picture
+  follows its own fade in, from black. Use no OBS *show* transition.
+- **Out**: at the end of the clip, or with *Fade out and stop*, picture and sound
+  fade as usual, then the black fades away. Only then the clip is over: until
+  then OBS sees it playing, and pause does nothing. With no fade out the last
+  picture fades away with the black.
+- With **Show nothing when the clip ends** off there is no way out: the black
+  stays, after *Fade out and stop* too. In a loop the background never moves.
+- *Stop*, or a file that cannot be opened: the black goes away at once.
+- Restart, seek and loop do not repeat the way in. If the background is already
+  leaving, or gone, a restart brings it back from where it is.
+- When the source is hidden it is no longer drawn, so it disappears at once,
+  unless the item has an OBS *hide* transition: that one fades it as it is. Off
+  air everything is reset, and the next time the way in starts from zero.
+- **Fade from / to**: *Transparent* is the same as *Black* here, as what is behind
+  the picture is the black background. With *Colour* the whole frame, bars
+  included, starts from that colour and ends with it before it fades away.
+- The preview in the editor does not show it.
 
 *Fade out and stop* (Settings > Hotkeys) fades at any moment, with the length
 of the fade out (the longer one if the sound has its own, 1 s if there is
@@ -173,7 +200,7 @@ cmake --build build --config RelWithDebInfo --target package_zip
 The unit tests cover the fades, the timeline, the loudness meter, and the decoder and player on a
 generated file (exact picture and sample after a seek, timing, loop, pause).
 With `-DMC_BUILD_SMOKE=ON` there is also `smoke_obs`, which runs the plugin in
-the real libobs and checks pixels and sound, and `ui_obs`, which uses the editor
+the real libobs and checks pixels and sound (background fade and slow files included), and `ui_obs`, which uses the editor
 and switches scenes in a portable copy of OBS: see `CMakeLists.txt`.
 
 GitHub Actions runs the same build and unit tests on every push. Pushing a tag
