@@ -23,6 +23,8 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <set>
+#include <vector>
 
 #include "check.hpp"
 
@@ -40,10 +42,27 @@ struct Pixel {
 	int r = -1, g = -1, b = -1, a = -1;
 };
 
-/* a pixel (default: the centre), drawn on transparent like in an SDR scene (premultiplied) */
-static Pixel Grab(obs_source_t *s, int x = -1, int y = -1)
+/* the picture, drawn on transparent like in an SDR scene (premultiplied) */
+struct Image {
+	uint32_t cx = 0, cy = 0;
+	std::vector<uint8_t> data;
+	Pixel At(int x, int y) const
+	{
+		Pixel p;
+		if (data.empty() || x < 0 || y < 0 || x >= (int)cx || y >= (int)cy)
+			return p;
+		const uint8_t *c = &data[4 * ((size_t)y * cx + x)];
+		p.r = c[0];
+		p.g = c[1];
+		p.b = c[2];
+		p.a = c[3];
+		return p;
+	}
+};
+
+static Image GrabAll(obs_source_t *s)
 {
-	Pixel p;
+	Image image;
 	obs_enter_graphics();
 	const uint32_t cx = obs_source_get_width(s), cy = obs_source_get_height(s);
 	if (cx && cy) {
@@ -66,11 +85,11 @@ static Pixel Grab(obs_source_t *s, int x = -1, int y = -1)
 			uint8_t *data;
 			uint32_t line;
 			if (gs_stagesurface_map(st, &data, &line)) {
-				const uint8_t *c = data + line * (y < 0 ? cy / 2 : y) + 4 * (x < 0 ? cx / 2 : x);
-				p.r = c[0];
-				p.g = c[1];
-				p.b = c[2];
-				p.a = c[3];
+				image.cx = cx;
+				image.cy = cy;
+				image.data.resize((size_t)cx * cy * 4);
+				for (uint32_t i = 0; i < cy; i++)
+					memcpy(&image.data[(size_t)i * cx * 4], data + (size_t)i * line, cx * 4);
 				gs_stagesurface_unmap(st);
 			}
 		}
@@ -78,7 +97,14 @@ static Pixel Grab(obs_source_t *s, int x = -1, int y = -1)
 		gs_texrender_destroy(tr);
 	}
 	obs_leave_graphics();
-	return p;
+	return image;
+}
+
+/* one pixel, by default the centre */
+static Pixel Grab(obs_source_t *s, int x = -1, int y = -1)
+{
+	const Image i = GrabAll(s);
+	return i.At(x < 0 ? (int)i.cx / 2 : x, y < 0 ? (int)i.cy / 2 : y);
 }
 
 static void Wait(int ms)
@@ -249,6 +275,8 @@ static bool ResetVideo(uint32_t cx, uint32_t cy)
 	const int r = obs_reset_video(&vi);
 	if (r != OBS_VIDEO_SUCCESS)
 		printf("obs_reset_video failed: %d\n", r);
+	if (r == OBS_VIDEO_SUCCESS)
+		obs_set_video_levels(300, 1000); /* as OBS does: without them HDR is black */
 	return r == OBS_VIDEO_SUCCESS;
 }
 
@@ -895,6 +923,143 @@ static void TestCrop(const char *file)
 	Wait(100);
 }
 
+/* A video of one grey, another one at every picture, with red borders of a tenth
+ * of its size: cropped, all that is seen must belong to the same picture. */
+static void TestCropMoving(const char *file)
+{
+	ResetVideo(1280, 720);
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "file", file);
+	obs_data_set_string(d, "background", "black");
+	obs_source_t *s = obs_source_create("media_clip_source", "moving", d, nullptr);
+	Wait(500);
+	const int w = (int)obs_source_get_width(s), h = (int)obs_source_get_height(s);
+	const int bw = w / 10, bh = h / 10;
+	for (const char *fit : {"original", "width", "height"}) {
+		for (const char *sides : {"none", "all", "left and right", "above and below"}) {
+			const bool x = sides[0] == 'l' || strcmp(sides, "all") == 0;
+			const bool y = strcmp(sides, "above and below") == 0 || strcmp(sides, "all") == 0;
+			/* cropped from the first picture on: nothing old to look at */
+			obs_set_output_source(0, nullptr);
+			Wait(60);
+			obs_data_set_int(d, "crop_left", x ? bw : 0);
+			obs_data_set_int(d, "crop_right", x ? bw : 0);
+			obs_data_set_int(d, "crop_top", y ? bh : 0);
+			obs_data_set_int(d, "crop_bottom", y ? bh : 0);
+			obs_data_set_string(d, "fit", fit);
+			obs_source_update(s, d);
+			obs_set_output_source(0, s);
+			Wait(250);
+			/* the grey area on the source */
+			const int cw = x ? w - 2 * bw : w, ch = y ? h - 2 * bh : h;
+			const double cx = fit[0] == 'o' ? cw : 1280, cy = fit[0] == 'o' ? ch : 720;
+			const double k = fit[0] == 'o' ? 1 : fit[0] == 'w' ? cx / cw : cy / ch;
+			const double gw = (w - 2 * bw) * k, gh = (h - 2 * bh) * k;
+			const double l = std::max(0.0, (cx - gw) / 2), t = std::max(0.0, (cy - gh) / 2);
+			const double m = 1 + 3 * std::max(1.0, k); /* off the smeared edge of the red */
+			std::set<int> levels;
+			int torn = 0;
+			for (int n = 0; n < 12; n++) {
+				const Image image = GrabAll(s);
+				const Pixel first = image.At((int)cx / 2, (int)cy / 2);
+				levels.insert(first.r / 10);
+				bool same = first.r > 20;
+				for (int i = 0; i < 9; i++)
+					for (int j = 0; j < 9; j++) {
+						const Pixel p = image.At((int)(l + m + (cx - 2 * l - 2 * m) * i / 8.01),
+									 (int)(t + m + (cy - 2 * t - 2 * m) * j / 8.01));
+						const bool ok = std::abs(p.r - first.r) <= 3 && std::abs(p.g - first.r) <= 3 &&
+								std::abs(p.b - first.r) <= 3;
+						if (!ok && same && !torn)
+							printf("point %d,%d: %d %d %d, middle %d\n", i, j, p.r, p.g, p.b, first.r);
+						same = same && ok;
+					}
+				torn += !same;
+				Wait(37);
+			}
+			if (torn || levels.size() < 4) {
+				printf("%s %dx%d, fit %s, crop %s: %d of 12 torn, %d levels\n",
+				       strrchr(file, '/') ? strrchr(file, '/') + 1 : file, w, h, fit, sides, torn,
+				       (int)levels.size());
+				fails++;
+			}
+		}
+	}
+	obs_set_output_source(0, nullptr);
+	Wait(60);
+	obs_source_release(s);
+	obs_data_release(d);
+	Wait(100);
+}
+
+/* Colours and alpha are the same with the sides cropped or not (any format).
+ * The sums are to compare two builds of the plugin. */
+static void TestCropColours(const char *file)
+{
+	ResetVideo(1280, 720);
+	for (const char *background : {"transparent", "black"}) {
+		obs_data_t *d = obs_data_create();
+		obs_data_set_string(d, "file", file);
+		obs_data_set_string(d, "background", background);
+		obs_source_t *s = obs_source_create("media_clip_source", "colours", d, nullptr);
+		obs_set_output_source(0, s);
+		Wait(300);
+		obs_source_media_play_pause(s, true);
+		obs_source_media_set_time(s, 500);
+		Wait(300);
+		std::string sums;
+		Image whole;
+		for (const char *fit : {"original", "width", "height"}) {
+			obs_data_set_string(d, "fit", fit);
+			obs_source_update(s, d);
+			Wait(60);
+			whole = GrabAll(s);
+			unsigned sum = 2166136261u;
+			for (uint8_t b : whole.data)
+				sum = (sum ^ b) * 16777619u;
+			sums += " " + std::to_string(sum);
+		}
+		obs_data_set_int(d, "crop_left", 40);
+		obs_data_set_int(d, "crop_right", 40);
+		obs_source_update(s, d);
+		Wait(60);
+		const Image cropped = GrabAll(s);
+		int worst = 0, seen = 0, off = 0;
+		CHECK(cropped.data.size() == whole.data.size() && !whole.data.empty());
+		for (int y = 0; y < 720; y++)
+			for (int x = 0; x < 1280; x++) {
+				const Pixel a = whole.At(x, y), b = cropped.At(x, y);
+				if (b.a <= 0 || (b.r == 0 && b.g == 0 && b.b == 0))
+					continue; /* cut away */
+				/* sharp edges are not compared: HDR is converted before the
+				 * scaling and not after, and the crop leaves no trace of
+				 * what is beyond it */
+				bool flat = true;
+				for (const int k : {-2, 2}) {
+					const Pixel u = whole.At(x + k, y), v = whole.At(x, y + k), c = cropped.At(x + k, y);
+					for (const Pixel &n : {u, v})
+						flat = flat && std::abs(n.r - a.r) + std::abs(n.g - a.g) + std::abs(n.b - a.b) <= 6;
+					flat = flat && c.a > 0 && (c.r || c.g || c.b);
+				}
+				if (!flat)
+					continue;
+				seen++;
+				const int e = std::max({std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b),
+							std::abs(a.a - b.a)});
+				worst = std::max(worst, e);
+				off += e > 2;
+			}
+		printf("%s, %s: %d pixels, %d differ, by %d at most, sums%s\n",
+		       strrchr(file, '/') ? strrchr(file, '/') + 1 : file, background, seen, off, worst, sums.c_str());
+		CHECK(seen > 100000 && off <= seen / 10000); /* a few corners */
+		obs_set_output_source(0, nullptr);
+		Wait(60);
+		obs_source_release(s);
+		obs_data_release(d);
+		Wait(60);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -931,6 +1096,12 @@ int main(int argc, char **argv)
 	} else if (strcmp(argv[3], "--crop") == 0) {
 		for (int i = 4; i < argc; i++)
 			TestCrop(argv[i]);
+	} else if (strcmp(argv[3], "--moving") == 0) {
+		for (int i = 4; i < argc; i++)
+			TestCropMoving(argv[i]);
+	} else if (strcmp(argv[3], "--colours") == 0) {
+		for (int i = 4; i < argc; i++)
+			TestCropColours(argv[i]);
 	} else if (strcmp(argv[3], "--background") == 0 && argc > 4) {
 		RegisterCard();
 		if (argc == 5) {

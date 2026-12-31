@@ -273,6 +273,7 @@ ClipSource::~ClipSource()
 	obs_source_release(child);
 	obs_enter_graphics();
 	gs_texrender_destroy(texrender);
+	gs_texrender_destroy(cropTarget);
 	obs_leave_graphics();
 }
 
@@ -517,10 +518,11 @@ void ClipSource::VideoTick()
 	ReadCanvas();
 	if (!editor) {
 		CheckOnAir();
-		if (texrender && !shown && !onAir) {
+		if ((texrender || cropTarget) && !shown && !onAir) {
 			obs_enter_graphics();
 			gs_texrender_destroy(texrender);
-			texrender = nullptr;
+			gs_texrender_destroy(cropTarget);
+			texrender = cropTarget = nullptr;
 			obs_leave_graphics();
 		}
 	}
@@ -566,24 +568,70 @@ void ClipSource::TickCover(const ClipPlayer::Status &s)
 	covering = on || a > 0;
 }
 
-/* The video in its place, on a render target as big as the source. */
-void ClipSource::DrawPicture()
+/* Starts a render target: linear light, premultiplied alpha, transparent (or
+ * with the given opacity of black). EndTarget() only if it returns true. */
+static bool BeginTarget(gs_texrender_t *&target, uint32_t cx, uint32_t cy, float black, bool &prevLinear)
 {
-	const Placement p = PlaceVideo(obs_source_get_width(child), obs_source_get_height(child));
-	/* what is cropped must not end up on the background */
-	const gs_rect visible = {std::max(0, p.left), std::max(0, p.top),
-				 std::min(p.width, p.left + p.cx) - std::max(0, p.left),
-				 std::min(p.height, p.top + p.cy) - std::max(0, p.top)};
-	const bool cropped = crop.load().Any();
-	if (cropped)
-		gs_set_scissor_rect(&visible);
+	if (!target)
+		target = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	gs_texrender_reset(target);
+	if (!gs_texrender_begin_with_color_space(target, cx, cy, gs_get_color_space()))
+		return false;
+	prevLinear = gs_set_linear_srgb(true);
+	vec4 background;
+	vec4_set(&background, 0.0f, 0.0f, 0.0f, black);
+	gs_clear(GS_CLEAR_COLOR, &background, 0.0f, 0);
+	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
+	gs_blend_state_push();
+	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+	return true;
+}
+
+static void EndTarget(gs_texrender_t *target, bool prevLinear)
+{
+	gs_blend_state_pop();
+	gs_set_linear_srgb(prevLinear);
+	gs_texrender_end(target);
+}
+
+/* The part of the video left by the crop, on a texture as big as that. No
+ * scissor here or anywhere the child is drawn: OBS converts the new pictures
+ * in that very call, and the scissor would cut the conversion too. */
+gs_texture_t *ClipSource::CropPicture(uint32_t w, uint32_t h)
+{
+	const Placement p = Place((int)w, (int)h, crop, Fit::Original, 0, 0);
+	bool prevLinear;
+	if (!BeginTarget(cropTarget, p.width, p.height, 0.0f, prevLinear))
+		return nullptr;
 	gs_matrix_push();
 	gs_matrix_translate3f((float)p.x, (float)p.y, 0.0f);
-	gs_matrix_scale3f((float)p.scaleX, (float)p.scaleY, 1.0f);
 	obs_source_video_render(child);
 	gs_matrix_pop();
-	if (cropped)
-		gs_set_scissor_rect(nullptr);
+	EndTarget(cropTarget, prevLinear);
+	return gs_texrender_get_texture(cropTarget);
+}
+
+/* The video in its place, on a render target as big as the source. */
+void ClipSource::DrawPicture(gs_texture_t *cropped)
+{
+	const Placement p = PlaceVideo(obs_source_get_width(child), obs_source_get_height(child));
+	gs_matrix_push();
+	if (cropped) {
+		gs_matrix_translate3f((float)p.left, (float)p.top, 0.0f);
+		gs_matrix_scale3f((float)p.scaleX, (float)p.scaleY, 1.0f);
+		gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+		gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), cropped);
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA); /* premultiplied */
+		while (gs_effect_loop(effect, "Draw"))
+			gs_draw_sprite(cropped, 0, 0, 0);
+		gs_blend_state_pop();
+	} else {
+		gs_matrix_translate3f((float)p.x, (float)p.y, 0.0f);
+		gs_matrix_scale3f((float)p.scaleX, (float)p.scaleY, 1.0f);
+		obs_source_video_render(child);
+	}
+	gs_matrix_pop();
 }
 
 void ClipSource::VideoRender()
@@ -611,26 +659,21 @@ void ClipSource::VideoRender()
 		return;
 	}
 
-	/* 1. the picture and its background, linear light and premultiplied alpha, in the current
-	 * colour space (OBS draws 8-bit formats premultiplied, others not) */
+	/* 1. the picture and its background, in the current colour space (OBS
+	 * draws 8-bit formats premultiplied, others not) */
 	const gs_color_space space = gs_get_color_space();
-	if (!texrender)
-		texrender = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-	gs_texrender_reset(texrender);
-	if (!gs_texrender_begin_with_color_space(texrender, cx, cy, space))
+	gs_texture_t *cropped = nullptr;
+	if (picture && framed && crop.load().Any()) {
+		cropped = CropPicture(obs_source_get_width(child), obs_source_get_height(child));
+		if (!cropped)
+			return;
+	}
+	bool prevLinear;
+	if (!BeginTarget(texrender, cx, cy, framed && blackBackground ? 1.0f : 0.0f, prevLinear))
 		return;
-	const bool prevLinear = gs_set_linear_srgb(true);
-	vec4 background;
-	vec4_set(&background, 0.0f, 0.0f, 0.0f, framed && blackBackground ? 1.0f : 0.0f);
-	gs_clear(GS_CLEAR_COLOR, &background, 0.0f, 0);
-	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
-	gs_blend_state_push();
-	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 	if (picture)
-		DrawPicture();
-	gs_blend_state_pop();
-	gs_set_linear_srgb(prevLinear);
-	gs_texrender_end(texrender);
+		DrawPicture(cropped);
+	EndTarget(texrender, prevLinear);
 
 	gs_texture_t *tex = gs_texrender_get_texture(texrender);
 	if (!tex)

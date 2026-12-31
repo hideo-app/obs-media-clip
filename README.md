@@ -77,8 +77,8 @@ Properties:
 - **Crop** top, bottom, left, right: pixels of the video, as it is seen, to cut
   away before it is fitted: for files with black bars inside the picture. *As the
   video* takes the size that is left. A crop that would leave nothing is ignored.
-  When the picture is scaled up a thin line of the bar can remain: crop 1 or 2
-  pixels more.
+  Compression can smear the edge of a bar: if a thin line of it remains, crop 1
+  or 2 pixels more.
 - **Background** (only when fitted): black or transparent, where the video does
   not cover the canvas and behind videos with transparency. It fades with the
   picture, unless it has a fade of its own:

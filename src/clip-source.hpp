@@ -52,7 +52,8 @@ private:
 	bool Framed() const;
 	void TickCover(const mc::ClipPlayer::Status &s);
 	void CheckCrop();
-	void DrawPicture();
+	gs_texture_t *CropPicture(uint32_t w, uint32_t h);
+	void DrawPicture(gs_texture_t *cropped);
 	mc::Placement PlaceVideo(uint32_t w, uint32_t h) const;
 	void OutputVideo(const mc::MediaItem &item, uint64_t ts, bool still);
 	void OutputAudio(const mc::MediaItem &item, uint64_t ts);
@@ -97,6 +98,7 @@ private:
 	std::atomic<bool> toTransparent{false};
 	std::atomic<uint32_t> fadeColor{0xFF000000};
 	gs_texrender_t *texrender = nullptr;
+	gs_texrender_t *cropTarget = nullptr; /* only for a fitted crop */
 
 	obs_hotkey_pair_id hkPlay = OBS_INVALID_HOTKEY_PAIR_ID;
 	obs_hotkey_id hkRestart = OBS_INVALID_HOTKEY_ID;

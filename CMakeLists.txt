@@ -205,6 +205,9 @@ endif()
 #   smoke_obs <media-clip.dll> <data dir> --background <white 640x360 clip> [other white clips]...
 #   smoke_obs <media-clip.dll> <data dir> --crop <640x360 clip> <the same rotated by 90 degrees> <4K clip>
 #     white, with coloured borders of 1/10 on every side
+#   smoke_obs <media-clip.dll> <data dir> --moving <file>...
+#     another grey at every picture, with red borders of 1/10 on every side
+#   smoke_obs <media-clip.dll> <data dir> --colours <file at least 1 s long>...
 # run from the bin/64bit folder of OBS
 option(MC_BUILD_SMOKE "Build the libobs smoke test" OFF)
 if(MC_BUILD_SMOKE)
