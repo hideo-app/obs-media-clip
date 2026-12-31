@@ -198,6 +198,35 @@ static void TestPlayback(const char *white)
 	obs_data_release(d);
 }
 
+/* the sound comes from another, louder file; then the original comes back */
+static void TestSound(const char *white, const char *loud)
+{
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "file", white);
+	obs_data_set_bool(d, "audio_replace", true);
+	obs_data_set_string(d, "audio_file", loud);
+	obs_data_set_double(d, "fade_in", 0.8);
+	obs_source_t *s = obs_source_create("media_clip_source", "sound", d, nullptr);
+	obs_source_add_audio_capture_callback(s, OnAudio, nullptr);
+	Wait(300);
+	obs_set_output_source(0, s);
+	Wait(400);
+	CHECK_NEAR(g_peak, 0.5 * Seconds(s) / 0.8, 0.05);
+	Wait(600);
+	CHECK_NEAR(g_peak, 0.5, 0.03);
+	CHECK(Grab(s).r >= 253);
+	obs_data_set_bool(d, "audio_replace", false);
+	obs_source_update(s, d);
+	Wait(400);
+	CHECK(obs_source_media_get_state(s) == OBS_MEDIA_STATE_PLAYING);
+	CHECK_NEAR(Seconds(s), 1.35, 0.15);
+	CHECK_NEAR(g_peak, 0.125, 0.01);
+	obs_set_output_source(0, nullptr);
+	obs_source_remove_audio_capture_callback(s, OnAudio, nullptr);
+	obs_source_release(s);
+	obs_data_release(d);
+}
+
 /* any other file: must open, play and show a picture (if it has one) */
 static void TestFile(const char *file, bool hw)
 {
@@ -278,6 +307,8 @@ int main(int argc, char **argv)
 		}
 	} else {
 		TestPlayback(argv[3]);
+		if (argc > 4)
+			TestSound(argv[3], argv[4]);
 	}
 
 	obs_shutdown();

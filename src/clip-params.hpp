@@ -16,6 +16,7 @@ constexpr int64_t kNoEnd = INT64_MAX;
 
 struct ClipParams {
 	std::string path;
+	std::string soundPath; /* replaces the sound of the file; empty = original */
 	bool hwDecode = false;
 	bool loop = false;
 	int64_t startUs = 0;

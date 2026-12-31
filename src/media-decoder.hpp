@@ -49,6 +49,7 @@ struct MediaInfo {
 	int rotation = 0; /* clockwise degrees: 0, 90, 180, 270 */
 	int64_t frameUs = 40000;
 	uint16_t maxLuminance = 0;
+	std::string soundError; /* ClipReader: why the sound file is not used */
 };
 
 /* Pixel formats that OBS can show without a conversion on the CPU. */
@@ -65,6 +66,8 @@ public:
 	void Close();
 	bool IsOpen() const { return fmt != nullptr; }
 	const MediaInfo &Info() const { return info; }
+	/* Without audio only the pictures are read. A seek must follow. */
+	void SetAudioEnabled(bool on);
 
 	bool SeekExact(int64_t us);
 	/* Next picture or audio block in presentation order; false at the end. */
@@ -102,6 +105,7 @@ private:
 	SwrContext *swr = nullptr;
 	int swrRate = 0, swrFormat = -1, swrChannels = 0, swrOutChannels = 0;
 	bool readEof = false;
+	bool audioOn = true;
 	Stream video, audio;
 	MediaInfo info;
 	int64_t target = 0;

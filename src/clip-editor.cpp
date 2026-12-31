@@ -46,7 +46,7 @@ public:
 		setAttribute(Qt::WA_NoSystemBackground);
 		setAttribute(Qt::WA_OpaquePaintEvent);
 		setAttribute(Qt::WA_DontCreateNativeAncestors);
-		setMinimumSize(160, 130);
+		setMinimumSize(160, 100);
 		setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 	}
 	~PreviewWidget() override { DestroyDisplay(); }
@@ -117,11 +117,13 @@ class PeakReader {
 public:
 	static constexpr int64_t kBinUs = 10000;
 
-	explicit PeakReader(const std::string &path)
+	/* the sound file if it can be opened, else the media file: as the player */
+	PeakReader(const std::string &path, const std::string &soundPath)
 	{
-		thread = std::thread([this, path]() {
+		thread = std::thread([this, path, soundPath]() {
 			std::string error;
-			if (!decoder.Open(path, false, true, error))
+			if ((soundPath.empty() || !decoder.Open(soundPath, false, true, error)) &&
+			    !decoder.Open(path, false, true, error))
 				return;
 			decoder.SeekExact(0);
 			MediaItem item;
@@ -355,6 +357,10 @@ public:
 		soundRow->addWidget(audioFields);
 		soundRow->addStretch();
 
+		soundWarning = new QLabel(T_("Editor.CannotOpenAudio"), this);
+		soundWarning->setWordWrap(true);
+		soundWarning->setVisible(false);
+
 		auto *layout = new QVBoxLayout(this);
 		layout->setContentsMargins(0, 0, 0, 6);
 		layout->addWidget(preview, 1);
@@ -362,6 +368,7 @@ public:
 		layout->addLayout(transport);
 		layout->addLayout(values);
 		layout->addLayout(soundRow);
+		layout->addWidget(soundWarning);
 
 		timeline->onSeek = [this](int64_t t) { SeekTo(t); };
 		timeline->onRangeChanged = [this](Handle h) {
@@ -451,7 +458,7 @@ private:
 	{
 		peaks.reset();
 		if (!params.path.empty())
-			peaks = std::make_unique<PeakReader>(params.path);
+			peaks = std::make_unique<PeakReader>(params.path, params.soundPath);
 	}
 
 	void UpdateSource()
@@ -481,6 +488,15 @@ private:
 				obs_data_set_double(settings, "end", 0);
 				applyTimer->start();
 			}
+			const bool dropSound = newFile && !params.path.empty() && !p.soundPath.empty() &&
+					       p.soundPath == params.soundPath;
+			if (dropSound) {
+				/* so does the sound made for the old one */
+				p.soundPath.clear();
+				obs_data_set_bool(settings, "audio_replace", false);
+				applyTimer->start();
+			}
+			const bool newSound = p.soundPath != params.soundPath;
 			const bool reopen = newFile || p.hwDecode != params.hwDecode;
 			params = p;
 			obs_data_t *s = PreviewSettings(settings);
@@ -491,9 +507,6 @@ private:
 				SetControlsEnabled(false);
 				time->clear();
 				length->clear();
-				timeline->SetPeaks({}, PeakReader::kBinUs);
-				if (newFile)
-					ReadPeaks();
 				clip->Player().Seek(p.startUs);
 			} else if (ready) {
 				auto differs = [](int64_t a, int64_t b) { return std::llabs(a - b) > 1000; };
@@ -503,7 +516,13 @@ private:
 				    differs(p.audioOutUs, Range().audioOut) || p.audioFades != timeline->audioFades)
 					LoadRange();
 			}
+			if (newFile || newSound) {
+				timeline->SetPeaks({}, PeakReader::kBinUs);
+				ReadPeaks();
+			}
 			lastJson = obs_data_get_json(settings);
+			if (dropSound)
+				obs_source_update_properties(src);
 		}
 		obs_data_release(settings);
 		obs_source_release(src);
@@ -531,6 +550,14 @@ private:
 			ReadSettings();
 
 		const ClipPlayer::Status s = clip->Player().GetStatus();
+		/* another sound file: the length changes if there is no video */
+		if (ready && s.info.durationUs > 0 && s.info.durationUs != info.durationUs)
+			ready = false;
+		if (ready && s.info.durationUs > 0 && s.info.hasAudio != info.hasAudio) {
+			info = s.info;
+			SetControlsEnabled(true);
+		}
+		soundWarning->setVisible(!s.info.soundError.empty());
 		if (!ready) {
 			if (s.state == PlayState::Error)
 				time->setText(T_("Editor.CannotOpen"));
@@ -699,7 +726,7 @@ private:
 	PreviewWidget *preview;
 	TimelineWidget *timeline;
 	QToolButton *play;
-	QLabel *time, *length;
+	QLabel *time, *length, *soundWarning;
 	QDoubleSpinBox *start, *end, *fadeIn, *fadeOut, *audioIn, *audioOut;
 	QCheckBox *separate;
 	QWidget *audioFields;
@@ -720,6 +747,7 @@ bool EmbedInto(QWidget *window, obs_source_t *source, const QString &mark)
 		return false;
 
 	plain->hide();
+	frame->setMinimumSize(0, 0); /* follow the needs of the editor instead */
 	auto *panel = new ClipEditorPanel(frame, source);
 	frame->layout()->addWidget(panel);
 	panel->SetEmbedded(true);

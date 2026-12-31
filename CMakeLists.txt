@@ -123,6 +123,7 @@ gen_obs_import_lib("${OBS_BIN_DIR}/obs-frontend-api.dll" "${OBS_IMPORT_DIR}/obs-
 add_library(media-clip MODULE
     src/plugin-main.cpp
     src/media-decoder.cpp
+    src/clip-reader.cpp
     src/clip-player.cpp
     src/clip-source.cpp
     src/timeline-widget.cpp
@@ -174,7 +175,7 @@ if(MC_BUILD_TESTS)
     foreach(_t fade timeline media)
         set(_src tests/test_${_t}.cpp)
         if(_t STREQUAL "media")
-            list(APPEND _src src/media-decoder.cpp src/clip-player.cpp)
+            list(APPEND _src src/media-decoder.cpp src/clip-reader.cpp src/clip-player.cpp)
         endif()
         add_executable(test_${_t} ${_src})
         target_include_directories(test_${_t} PRIVATE src "${FFMPEG_DEPS_DIR}/include")
@@ -187,10 +188,13 @@ if(MC_BUILD_TESTS)
         set_tests_properties(${_t} PROPERTIES TIMEOUT 60
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${OBS_BIN_DIR}")
     endforeach()
+    add_test(NAME sound COMMAND test_media sound)
+    set_tests_properties(sound PROPERTIES TIMEOUT 60
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${OBS_BIN_DIR}")
 endif()
 
 # Check of the real plugin inside libobs, without the OBS window (needs a GPU):
-#   smoke_obs <media-clip.dll> <data dir> <white clip>
+#   smoke_obs <media-clip.dll> <data dir> <white clip> [louder sound file]
 #   smoke_obs <media-clip.dll> <data dir> --files <file>...
 # run from the bin/64bit folder of OBS
 option(MC_BUILD_SMOKE "Build the libobs smoke test" OFF)
@@ -204,7 +208,7 @@ if(MC_BUILD_SMOKE)
 
     # Test of the editor in the real OBS window: a second plugin, to be put with
     # media-clip in a PORTABLE COPY of OBS (it closes OBS when it is done).
-    # Environment: MC_UI_CLIP = a 20 s and MC_UI_CLIP2 = a 6 s video,
+    # Environment: MC_UI_CLIP = a 20 s and MC_UI_CLIP2 = a 6 s video, MC_UI_SOUND = a sound file,
     # MC_UI_OUT = folder for ui.log and the screenshots
     add_library(ui_obs MODULE tests/ui_obs.cpp)
     target_include_directories(ui_obs PRIVATE "${OBS_GENERATED_DIR}" "${OBS_SRC_DIR}/libobs"

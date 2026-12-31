@@ -8,6 +8,8 @@ before it goes into OBS.
 - Fade in and fade out with separate lengths, from / to black, a colour or
   transparent. The sound fades with the picture, and the fade out starts by
   itself before the end of the clip. The sound can also have its own fades.
+- The sound can come from another file, such as a mix made afterwards, with no
+  need to merge it into the video.
 - All inside the source properties: preview with sound, waveform and a
   timeline to drag start, end and fades.
 - Hotkeys and the OBS media controls, including *Fade out and stop*.
@@ -53,7 +55,13 @@ The preview sound goes to the OBS monitoring device. If *Desktop Audio*
 captures that device the stream hears it: turn **Sound** off in the editor.
 
 Properties:
-- Start and end are reset when another file is chosen, the fades are kept.
+- **Replace the audio with another file**: that file is played instead of the
+  audio of the video. The two are aligned at the start of the files, not at the
+  start point: export the whole track, not only the selected part. Where it is
+  shorter than the video there is silence, where it is longer it is cut. If it
+  cannot be opened the original audio is used, and the editor says so.
+- When another file is chosen, start and end are reset and the original audio is
+  back; the fades are kept.
 - Files of unknown length have no timeline: start, end (0 = end of the file)
   and fades are plain fields there.
 - **Restart when the source becomes active** (default): the clip starts when
@@ -74,6 +82,7 @@ the right arrow is *Fade out and stop*.
 - `media-decoder`: FFmpeg reader. A seek goes to the previous keyframe, then
   decodes and drops pictures and samples up to the exact point. (The OBS media
   source shows the keyframe instead.)
+- `clip-reader`: puts together the media file and the file that replaces its sound.
 - `clip-player`: real-time playback thread, independent from OBS. While idle
   it keeps the first picture decoded, so that the clip starts at once.
 - `clip-source`: the OBS source. Pictures go through a hidden async source, so

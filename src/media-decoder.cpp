@@ -242,8 +242,16 @@ void MediaDecoder::Close()
 	av_buffer_unref(&hwDevice);
 	avformat_close_input(&fmt);
 	readEof = false;
+	audioOn = true;
 	target = 0;
 	info = MediaInfo();
+}
+
+void MediaDecoder::SetAudioEnabled(bool on)
+{
+	audioOn = on;
+	if (audio.st)
+		audio.st->discard = on ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
 }
 
 bool MediaDecoder::RawSeek(int64_t us)
@@ -266,6 +274,14 @@ bool MediaDecoder::SeekExact(int64_t us)
 	if (!fmt)
 		return false;
 	target = std::max<int64_t>(0, us);
+
+	/* sound shorter than its video: do not look for it through the whole file */
+	if (!info.hasVideo && info.durationUs > 0 && target > info.durationUs + 1000000 &&
+	    fmt->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE) {
+		FlushStream(audio);
+		audio.eof = true;
+		return true;
+	}
 
 	/* Audio decoders need a few blocks before the target to settle. Some
 	 * containers land after the requested time: go further back then. */
@@ -304,7 +320,7 @@ bool MediaDecoder::ReadPacket()
 	}
 	if (pkt->stream_index == video.index)
 		video.packets.push_back(pkt);
-	else if (pkt->stream_index == audio.index)
+	else if (pkt->stream_index == audio.index && audioOn)
 		audio.packets.push_back(pkt);
 	else
 		av_packet_free(&pkt);
@@ -435,7 +451,7 @@ void MediaDecoder::FillVideo()
 void MediaDecoder::FillAudio()
 {
 	FramePtr f(av_frame_alloc());
-	while (info.hasAudio && audio.ready.empty() && !audio.eof) {
+	while (info.hasAudio && audioOn && audio.ready.empty() && !audio.eof) {
 		int64_t pts = 0;
 		if (!DecodeFrame(audio, f.get(), pts))
 			return;

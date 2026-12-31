@@ -30,7 +30,8 @@ static bool Encode(AVFormatContext *f, AVCodecContext *c, AVStream *st, AVFrame 
 	return true;
 }
 
-static bool MakeFile(const char *path, bool withVideo)
+/* inverted: same samples with the opposite sign, to tell two files apart */
+static bool MakeFile(const char *path, bool withVideo, int seconds = SECONDS, bool inverted = false)
 {
 	AVFormatContext *f = nullptr;
 	avformat_alloc_output_context2(&f, nullptr, "matroska", path);
@@ -79,7 +80,7 @@ static bool MakeFile(const char *path, bool withVideo)
 	if (avio_open(&f->pb, path, AVIO_FLAG_WRITE) < 0 || avformat_write_header(f, nullptr) < 0)
 		return false;
 
-	for (int n = 0; n < FPS * SECONDS; n++) {
+	for (int n = 0; n < FPS * seconds; n++) {
 		if (v) {
 			AVFrame *fr = av_frame_alloc();
 			fr->format = AV_PIX_FMT_YUV420P;
@@ -105,7 +106,7 @@ static bool MakeFile(const char *path, bool withVideo)
 		for (int i = 0; i < fr->nb_samples; i++) {
 			const int64_t k = (int64_t)n * fr->nb_samples + i;
 			const int16_t val = (int16_t)(1000 + k * 30000 / (RATE * SECONDS));
-			((int16_t *)fr->data[0])[i * 2] = ((int16_t *)fr->data[0])[i * 2 + 1] = val;
+			((int16_t *)fr->data[0])[i * 2] = ((int16_t *)fr->data[0])[i * 2 + 1] = inverted ? -val : val;
 		}
 		fr->pts = (int64_t)n * fr->nb_samples;
 		Encode(f, a, as, fr);
@@ -378,9 +379,141 @@ static void TestAudioOnly(const char *path)
 	CHECK_NEAR(SampleTime(i.planes[0][0]), 6.123, 0.0008);
 }
 
-int main()
+/* sound from another file: 5 s, opposite sign */
+static void TestSoundFile(const char *path, const char *sound, const char *audioOnly)
+{
+	ClipReader r;
+	std::string err;
+	CHECK(r.Open(path, false, sound, err));
+	CHECK(r.Info().hasVideo && r.Info().hasAudio && r.Info().soundError.empty());
+	CHECK_NEAR(r.Info().durationUs, SECONDS * 1e6, 50000);
+	for (double t : {3.96, 0.0, 2.53, 4.9, 7.77, 5.5, 1.2}) {
+		CHECK(r.SeekExact((int64_t)std::llround(t * 1e6)));
+		MediaItem i;
+		int pictures = 0, blocks = 0;
+		int64_t last = -1;
+		const int expected = (int)std::floor((t + 0.001) * FPS + 1e-6);
+		for (int n = 0; n < 40 && r.Next(i); n++) {
+			CHECK(i.pts >= last);
+			last = i.pts;
+			if (i.isVideo) {
+				CHECK_NEAR(PictureNumber(i.frame.get()), expected + pictures, 0);
+				pictures++;
+			} else {
+				if (!blocks)
+					CHECK_NEAR(i.pts, t * 1e6, 50);
+				CHECK_NEAR(SampleTime(-i.planes[0][0]), i.pts / 1e6, 0.0008);
+				blocks++;
+			}
+		}
+		CHECK(pictures > 5);
+		CHECK((blocks > 0) == (t < 5));
+	}
+
+	/* back to the original, and a file that is not there */
+	for (const char *none : {"", "does-not-exist.wav"}) {
+		r.SetSound(none);
+		CHECK(r.Info().soundError.empty() == (*none == 0));
+		CHECK(r.SeekExact(2000000));
+		MediaItem i;
+		while (r.Next(i) && i.isVideo)
+			;
+		CHECK(!i.isVideo);
+		CHECK_NEAR(SampleTime(i.planes[0][0]), 2.0, 0.0008);
+	}
+
+	/* no video: only the sound file counts */
+	CHECK(r.Open(audioOnly, false, sound, err));
+	CHECK_NEAR(r.Info().durationUs, 5e6, 50000);
+	CHECK(r.SeekExact(3000000));
+	MediaItem i;
+	CHECK(r.Next(i) && !i.isVideo);
+	CHECK_NEAR(SampleTime(-i.planes[0][0]), 3.0, 0.0008);
+
+	/* player: the sound file ends before the clip */
+	Recorder rec;
+	ClipPlayer pl(rec.Callbacks());
+	ClipParams p;
+	p.path = path;
+	p.soundPath = sound;
+	p.startUs = 4500000;
+	p.endUs = 5500000;
+	pl.SetParams(p);
+	Sleep(400);
+	pl.Restart();
+	Sleep(1200);
+	{
+		std::lock_guard<std::mutex> l(rec.m);
+		CHECK(rec.ended == 1 && rec.audio.size() == RATE / 2);
+		CHECK_NEAR(SampleTime(-rec.audio[0]), 4.5, 0.001);
+		CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1008, 30);
+	}
+
+	/* changed while playing: goes on from there, with a sound in step */
+	p.startUs = 1000000;
+	p.endUs = 2500000;
+	p.soundPath.clear();
+	pl.SetParams(p);
+	Sleep(200);
+	rec.Clear();
+	pl.Restart();
+	Sleep(700);
+	p.soundPath = sound;
+	pl.SetParams(p);
+	Sleep(300);
+	CHECK(pl.GetStatus().state == PlayState::Playing);
+	CHECK_NEAR(pl.GetStatus().positionUs / 1e6, 1.95, 0.1);
+	Sleep(900);
+	{
+		std::lock_guard<std::mutex> l(rec.m);
+		CHECK(rec.ended == 1 && rec.stopped == 0);
+		size_t k = 0;
+		while (k < rec.audio.size() && rec.audio[k] > 0)
+			k++;
+		CHECK_NEAR(k / (double)RATE, 0.7, 0.06);
+		CHECK(k < rec.audio.size());
+		if (k < rec.audio.size()) {
+			const double from = SampleTime(-rec.audio[k]);
+			CHECK_NEAR(from, 1.7, 0.06);
+			CHECK_NEAR((rec.audio.size() - k) / (double)RATE, 2.5 - from, 0.002);
+		}
+	}
+
+	/* changed while paused: stays there */
+	pl.SetPaused(true);
+	pl.Seek(2000000);
+	Sleep(150);
+	p.soundPath.clear();
+	pl.SetParams(p);
+	Sleep(200);
+	CHECK(pl.GetStatus().state == PlayState::Paused && pl.GetStatus().positionUs == 2000000);
+	rec.Clear();
+	pl.SetPaused(false);
+	Sleep(200);
+	{
+		std::lock_guard<std::mutex> l(rec.m);
+		CHECK(!rec.audio.empty() && !rec.pics.empty());
+		if (!rec.audio.empty())
+			CHECK_NEAR(SampleTime(rec.audio[0]), 2.0, 0.001);
+	}
+}
+
+int main(int argc, char **argv)
 {
 	av_log_set_level(AV_LOG_ERROR);
+	if (argc > 1 && strcmp(argv[1], "sound") == 0) {
+		if (!MakeFile("mc_snd_av.mkv", true) || !MakeFile("mc_snd_a.mka", false) ||
+		    !MakeFile("mc_snd_new.mka", false, 5, true)) {
+			printf("cannot create the test files\n");
+			return 1;
+		}
+		TestSoundFile("mc_snd_av.mkv", "mc_snd_new.mka", "mc_snd_a.mka");
+		remove("mc_snd_av.mkv");
+		remove("mc_snd_a.mka");
+		remove("mc_snd_new.mka");
+		printf("sound: %d failures\n", fails);
+		return fails;
+	}
 	if (!MakeFile("mc_test_av.mkv", true) || !MakeFile("mc_test_a.mka", false)) {
 		printf("cannot create the test files\n");
 		return 1;

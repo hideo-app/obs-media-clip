@@ -11,6 +11,8 @@
 #include <cmath>
 
 #define S_FILE "file"
+#define S_REPLACE "audio_replace"
+#define S_AUDIO_FILE "audio_file"
 #define S_START "start"
 #define S_END "end"
 #define S_FADE_IN "fade_in"
@@ -177,6 +179,9 @@ ClipSource::ClipSource(obs_data_t *settings, obs_source_t *src) : source(src), e
 		obs_source_set_async_rotation(child, i.rotation);
 		CLIP_LOG(LOG_INFO, "opened: %dx%d, %.3f s, audio: %s", i.width, i.height, i.durationUs / 1e6,
 			 i.hasAudio ? "yes" : "no");
+		if (!i.soundError.empty())
+			CLIP_LOG(LOG_WARNING, "cannot open the audio file, the original audio is used: %s",
+				 i.soundError.c_str());
 		if (i.durationUs <= 0) /* no timeline: show the plain fields */
 			obs_source_update_properties(source);
 	};
@@ -259,6 +264,8 @@ ClipParams ClipSource::ReadParams(obs_data_t *s)
 {
 	ClipParams p;
 	p.path = obs_data_get_string(s, S_FILE);
+	if (obs_data_get_bool(s, S_REPLACE))
+		p.soundPath = obs_data_get_string(s, S_AUDIO_FILE);
 	p.hwDecode = obs_data_get_bool(s, S_HW);
 	p.loop = obs_data_get_bool(s, S_LOOP);
 	p.startUs = ToUs(obs_data_get_double(s, S_START));
@@ -412,6 +419,16 @@ static bool FadeToChanged(obs_properties_t *props, obs_property_t *, obs_data_t 
 	return true;
 }
 
+static bool ReplaceChanged(obs_properties_t *props, obs_property_t *, obs_data_t *s)
+{
+	obs_property_t *file = obs_properties_get(props, S_AUDIO_FILE);
+	const bool show = obs_data_get_bool(s, S_REPLACE);
+	if (obs_property_visible(file) == show)
+		return false;
+	obs_property_set_visible(file, show);
+	return true;
+}
+
 static bool FileChanged(obs_properties_t *props, obs_property_t *, obs_data_t *s)
 {
 	obs_property_t *edit = obs_properties_get(props, "edit");
@@ -427,13 +444,20 @@ static bool FileChanged(obs_properties_t *props, obs_property_t *, obs_data_t *s
 obs_properties_t *ClipSource::Properties()
 {
 	obs_properties_t *props = obs_properties_create();
-	const std::string filter = std::string(T_("Filter.Media")) +
-				   " (*.mp4 *.m4v *.mov *.mkv *.webm *.avi *.ts *.mts *.m2ts *.mxf *.flv *.wmv *.mpg "
-				   "*.mpeg *.gif *.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.wma);;" +
-				   T_("Filter.All") + " (*.*)";
+	const std::string video = "*.mp4 *.m4v *.mov *.mkv *.webm *.avi *.ts *.mts *.m2ts *.mxf *.flv *.wmv *.mpg "
+				  "*.mpeg *.gif";
+	const std::string audio = "*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.wma *.aif *.aiff *.mka *.ac3";
+	const std::string all = std::string(";;") + T_("Filter.All") + " (*.*)";
+	const std::string filter = std::string(T_("Filter.Media")) + " (" + video + " " + audio + ")" + all;
+	/* the sound of another video is fine too */
+	const std::string audioFilter = std::string(T_("Filter.Audio")) + " (" + audio + ");;" + filter;
 	obs_property_t *p =
 		obs_properties_add_path(props, S_FILE, T_("File"), OBS_PATH_FILE, filter.c_str(), nullptr);
 	obs_property_set_modified_callback(p, FileChanged);
+	p = obs_properties_add_bool(props, S_REPLACE, T_("AudioReplace"));
+	obs_property_set_long_description(p, T_("AudioReplace.Tip"));
+	obs_property_set_modified_callback(p, ReplaceChanged);
+	obs_properties_add_path(props, S_AUDIO_FILE, T_("AudioFile"), OBS_PATH_FILE, audioFilter.c_str(), nullptr);
 
 	/* Start, end and fades are edited on the timeline, which moves into the
 	 * properties window as soon as that is on screen. The button is for

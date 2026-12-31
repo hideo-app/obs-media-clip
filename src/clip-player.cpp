@@ -24,7 +24,7 @@ ClipPlayer::~ClipPlayer()
 		std::lock_guard<std::mutex> lock(mutex);
 		quit = true;
 	}
-	decoder.abort = true;
+	reader.Abort();
 	cond.notify_all();
 	thread.join();
 }
@@ -35,6 +35,7 @@ void ClipPlayer::SetParams(const ClipParams &p)
 {
 	std::lock_guard<std::mutex> lock(mutex);
 	const bool reopen = p.path != params.path || p.hwDecode != params.hwDecode;
+	const bool newSound = p.soundPath != params.soundPath;
 	const int64_t oldStart = start;
 	params = p;
 	if (reopen) {
@@ -44,6 +45,8 @@ void ClipPlayer::SetParams(const ClipParams &p)
 		ResolveRange(params, info.durationUs, start, end);
 		if (start != oldStart && state != PlayState::Playing)
 			commands.prime = true;
+		if (newSound)
+			commands.sound = true;
 		commands.wake = true;
 	}
 	cond.notify_all();
@@ -174,8 +177,10 @@ void ClipPlayer::Handle(const Commands &c)
 	}
 	if (c.open)
 		Open();
-	if (!decoder.IsOpen())
+	if (!reader.IsOpen())
 		return;
+	if (c.sound && !c.open)
+		ChangeSound();
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		clipStart = start;
@@ -235,36 +240,71 @@ void ClipPlayer::Handle(const Commands &c)
 
 void ClipPlayer::Open()
 {
-	std::string path;
+	std::string path, soundPath;
 	bool hw;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		path = params.path;
+		soundPath = params.soundPath;
 		hw = params.hwDecode;
 		info = MediaInfo();
 	}
 	pending.clear();
 	primedAt = -1;
-	decoder.Close();
+	reader.Close();
 	SetIdle(PlayState::None, 0);
 	cb.stopped();
 	if (path.empty())
 		return;
 
 	std::string error;
-	if (!decoder.Open(path, hw, false, error)) {
+	if (!reader.Open(path, hw, soundPath, error)) {
 		SetIdle(PlayState::Error, 0);
 		cb.error(error);
 		return;
 	}
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		info = decoder.Info();
+		info = reader.Info();
 		ResolveRange(params, info.durationUs, start, end);
 		anchorPos = start;
 		state = PlayState::Stopped;
 	}
-	cb.opened(decoder.Info());
+	cb.opened(reader.Info());
+}
+
+/* The clip goes on from where it is, with the other sound. */
+void ClipPlayer::ChangeSound()
+{
+	std::string path;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		path = params.soundPath;
+	}
+	reader.SetSound(path);
+
+	int64_t pos;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		info = reader.Info();
+		ResolveRange(params, info.durationUs, start, end);
+		pos = state == PlayState::Playing || state == PlayState::Paused ? PositionLocked() : start;
+	}
+	primedAt = -1;
+	Prime(pos);
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (state == PlayState::Playing) {
+			primedAt = -1;
+			anchorPos = pos;
+			anchorOs = cb.now() + kLeadNs;
+		} else if (state == PlayState::Paused) {
+			primedAt = -1;
+		} else if (state == PlayState::Stopped) {
+			anchorPos = pos;
+		}
+	}
+	cb.opened(reader.Info());
 }
 
 /* Gets the clip ready so that the next start is immediate. */
@@ -273,7 +313,7 @@ void ClipPlayer::Prime(int64_t us)
 	if (primedAt == us)
 		return;
 	pending.clear();
-	decoder.SeekExact(us);
+	reader.SeekExact(us);
 	lastEnd = us;
 	Fetch();
 	primedAt = us;
@@ -299,7 +339,7 @@ void ClipPlayer::ShowPicture(int64_t us)
 	SetIdle(PlayState::Paused, us);
 	Prime(us);
 	primedAt = -1;
-	if (!decoder.Info().hasVideo)
+	if (!reader.Info().hasVideo)
 		return;
 	/* the sound that comes before the picture stays queued */
 	for (size_t i = 0; i < 64; i++) {
@@ -324,9 +364,9 @@ void ClipPlayer::SetIdle(PlayState s, int64_t pos)
 bool ClipPlayer::Fetch()
 {
 	MediaItem item;
-	if (!decoder.Next(item))
+	if (!reader.Next(item))
 		return false;
-	lastEnd = std::max(lastEnd, item.isVideo ? item.pts + decoder.Info().frameUs : item.EndUs());
+	lastEnd = std::max(lastEnd, item.isVideo ? item.pts + reader.Info().frameUs : item.EndUs());
 	pending.push_back(std::move(item));
 	return true;
 }

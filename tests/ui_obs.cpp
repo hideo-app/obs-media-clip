@@ -14,15 +14,18 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QEventLoop>
+#include <QImage>
+#include <QLabel>
 #include <QMainWindow>
 #include <QMouseEvent>
 #include <QPushButton>
-#include <QScreen>
 #include <QTimer>
 
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+
+#include <windows.h>
 
 static QString g_out;
 
@@ -60,8 +63,25 @@ static QDialog *Window()
 
 static void Shot(QWidget *w, const char *name)
 {
-	const QRect r = w->frameGeometry();
-	w->screen()->grabWindow(0, r.x(), r.y(), r.width(), r.height()).save(g_out + "/" + name);
+	/* the window alone, never what other programs show over it */
+	const HWND h = (HWND)w->winId();
+	RECT r;
+	GetWindowRect(h, &r);
+	const int cx = r.right - r.left, cy = r.bottom - r.top;
+	QImage image(cx, cy, QImage::Format_RGB32);
+	image.fill(Qt::black);
+	const HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
+	const HBITMAP bitmap = CreateCompatibleBitmap(screen, cx, cy);
+	const HGDIOBJ old = SelectObject(dc, bitmap);
+	PrintWindow(h, dc, 2 /* PW_RENDERFULLCONTENT */);
+	SelectObject(dc, old);
+	BITMAPINFO info = {};
+	info.bmiHeader = {sizeof(BITMAPINFOHEADER), cx, -cy, 1, 32, BI_RGB};
+	GetDIBits(dc, bitmap, 0, cy, image.bits(), &info, DIB_RGB_COLORS);
+	DeleteObject(bitmap);
+	DeleteDC(dc);
+	ReleaseDC(nullptr, screen);
+	image.save(g_out + "/" + name);
 }
 
 static void Mouse(QWidget *w, QEvent::Type type, QPointF at)
@@ -78,6 +98,17 @@ static void Drag(QWidget *w, double from, double to, double y)
 	Mouse(w, QEvent::MouseMove, {(from + to) / 2, y});
 	Mouse(w, QEvent::MouseMove, {to, y});
 	Mouse(w, QEvent::MouseButtonRelease, {to, y});
+}
+
+/* the parts of the editor fit in the window, none over another */
+static bool Overlaps(QWidget *panel)
+{
+	const auto parts = panel->findChildren<QWidget *>(Qt::FindDirectChildrenOnly);
+	for (QWidget *a : parts)
+		for (QWidget *b : parts)
+			if (a != b && a->isVisible() && b->isVisible() && a->geometry().intersects(b->geometry()))
+				return true;
+	return panel->height() > panel->parentWidget()->height();
 }
 
 static double Get(obs_source_t *s, const char *key)
@@ -180,6 +211,7 @@ static void Test()
 	CHECK(obs_source_media_get_state(s) == OBS_MEDIA_STATE_PLAYING);
 	CHECK_NEAR(obs_source_media_get_time(s) - t0, 700, 120);
 	Shot(w, "ui1.png");
+	CHECK(!Overlaps(panel));
 
 	/* another property rebuilds the form: the editor stays, no button */
 	d = obs_data_create();
@@ -192,7 +224,38 @@ static void Test()
 	CHECK(!HasEditButton(w));
 	CHECK_NEAR(spins[0]->value(), 6, 0.05);
 
-	/* another file: the points are reset, the fades stay */
+	/* sound from another file: a tick shows its field; missing, then found */
+	auto label = [w](const char *text) {
+		for (QLabel *l : w->findChildren<QLabel *>())
+			if (l->isVisible() && l->text().startsWith(text))
+				return true;
+		return false;
+	};
+	CHECK(!label("Audio file"));
+	QCheckBox *replace = nullptr;
+	for (QCheckBox *c : w->findChildren<QCheckBox *>())
+		if (c->text().startsWith("Replace the audio"))
+			replace = c;
+	CHECK(replace != nullptr);
+	if (replace)
+		replace->click();
+	Wait(300);
+	CHECK(label("Audio file"));
+	for (const char *file : {"C:/does-not-exist.wav", (const char *)getenv("MC_UI_SOUND")}) {
+		d = obs_data_create();
+		obs_data_set_string(d, "audio_file", file);
+		obs_source_update(s, d);
+		obs_data_release(d);
+		obs_source_update_properties(s);
+		Wait(700);
+		CHECK(label("Cannot open the audio") == (strstr(file, "not-exist") != nullptr));
+		CHECK(!Overlaps(panel));
+		CHECK_NEAR(spins[0]->value(), 6, 0.05);
+		CHECK(obs_source_media_get_state(s) == OBS_MEDIA_STATE_PLAYING);
+	}
+	Shot(w, "ui4.png");
+
+	/* another file: the points and the sound are reset, the fades stay */
 	d = obs_data_create();
 	obs_data_set_string(d, "file", getenv("MC_UI_CLIP2"));
 	obs_source_update(s, d);
@@ -202,6 +265,10 @@ static void Test()
 	CHECK_NEAR(spins[1]->value(), 6, 0.1);
 	CHECK_NEAR(Get(s, "start"), 0, 0);
 	CHECK_NEAR(Get(s, "end"), 0, 0);
+	d = obs_source_get_settings(s);
+	CHECK(!obs_data_get_bool(d, "audio_replace"));
+	obs_data_release(d);
+	CHECK(!label("Audio file"));
 	Shot(w, "ui2.png");
 
 	/* Cancel puts everything back, without asking to save. (MC_UI_CLIP2 must
@@ -261,7 +328,8 @@ static void OnEvent(obs_frontend_event e, void *)
 	if (e != OBS_FRONTEND_EVENT_FINISHED_LOADING)
 		return;
 	QTimer::singleShot(1000, qApp, []() {
-		Test();
+		if (!getenv("MC_UI_SKIP")) /* to compare the leaks of OBS alone */
+			Test();
 		printf("ui: %d failures\n", fails);
 		((QMainWindow *)obs_frontend_get_main_window())->close();
 	});
