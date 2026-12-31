@@ -27,6 +27,10 @@
 #define S_FIT "fit"
 #define S_BACKGROUND "background"
 #define S_BACKGROUND_FADE "background_fade"
+#define S_CROP_TOP "crop_top"
+#define S_CROP_BOTTOM "crop_bottom"
+#define S_CROP_LEFT "crop_left"
+#define S_CROP_RIGHT "crop_right"
 #define S_FADE_TO "fade_to"
 #define S_COLOR "fade_color"
 #define S_LOOP "loop"
@@ -183,6 +187,7 @@ ClipSource::ClipSource(obs_data_t *settings, obs_source_t *src) : source(src), e
 		width = side ? i.height : i.width;
 		height = side ? i.width : i.height;
 		maxLuminance = i.maxLuminance;
+		CheckCrop();
 		obs_source_set_async_rotation(child, i.rotation);
 		CLIP_LOG(LOG_INFO, "opened: %dx%d, %.3f s, audio: %s", i.width, i.height, i.durationUs / 1e6,
 			 i.hasAudio ? "yes" : "no");
@@ -310,6 +315,11 @@ void ClipSource::Update(obs_data_t *s)
 	fadeColor = strcmp(to, "color") == 0 ? (uint32_t)obs_data_get_int(s, S_COLOR) : 0xFF000000;
 	const char *how = obs_data_get_string(s, S_FIT);
 	fit = strcmp(how, "width") == 0 ? Fit::Width : strcmp(how, "height") == 0 ? Fit::Height : Fit::Original;
+	auto pixels = [s](const char *key) { return (int)std::clamp<long long>(obs_data_get_int(s, key), 0, 1000000); };
+	const Crop c{pixels(S_CROP_TOP), pixels(S_CROP_BOTTOM), pixels(S_CROP_LEFT), pixels(S_CROP_RIGHT)};
+	const Crop old = crop.exchange(c);
+	if (old.top != c.top || old.bottom != c.bottom || old.left != c.left || old.right != c.right)
+		CheckCrop();
 	blackBackground = strcmp(obs_data_get_string(s, S_BACKGROUND), "black") == 0;
 	backgroundFadeUs = BackgroundFade(s);
 	fadeInUs = p.fadeInUs;
@@ -463,20 +473,33 @@ bool ClipSource::Framed() const
 	return fit != Fit::Original && canvasWidth && canvasHeight;
 }
 
+void ClipSource::CheckCrop()
+{
+	const Crop c = crop;
+	if (width && height && !CropFits(c, width, height))
+		CLIP_LOG(LOG_WARNING, "the crop leaves nothing of the %dx%d video: not used", width.load(),
+			 height.load());
+}
+
+Placement ClipSource::PlaceVideo(uint32_t w, uint32_t h) const
+{
+	return Place((int)w, (int)h, crop, Framed() ? fit.load() : Fit::Original, (int)canvasWidth, (int)canvasHeight);
+}
+
 uint32_t ClipSource::Width() const
 {
 	if (Framed() && (width || covering))
 		return canvasWidth;
-	const uint32_t w = obs_source_get_width(child);
-	return w ? w : (uint32_t)width.load();
+	const uint32_t w = obs_source_get_width(child), h = obs_source_get_height(child);
+	return w && h ? PlaceVideo(w, h).width : PlaceVideo(width, height).width;
 }
 
 uint32_t ClipSource::Height() const
 {
 	if (Framed() && (height || covering))
 		return canvasHeight;
-	const uint32_t h = obs_source_get_height(child);
-	return h ? h : (uint32_t)height.load();
+	const uint32_t w = obs_source_get_width(child), h = obs_source_get_height(child);
+	return w && h ? PlaceVideo(w, h).height : PlaceVideo(width, height).height;
 }
 
 gs_color_space ClipSource::ColorSpace(size_t count, const gs_color_space *preferred) const
@@ -543,23 +566,24 @@ void ClipSource::TickCover(const ClipPlayer::Status &s)
 	covering = on || a > 0;
 }
 
-/* The video in an area of the given size: as it is, or scaled to the width or
- * the height of the area, in the middle. */
-void ClipSource::DrawPicture(uint32_t cx, uint32_t cy)
+/* The video in its place, on a render target as big as the source. */
+void ClipSource::DrawPicture()
 {
-	const uint32_t w = obs_source_get_width(child), h = obs_source_get_height(child);
-	if (w == cx && h == cy) {
-		obs_source_video_render(child);
-		return;
-	}
-	const double scale = fit == Fit::Width ? (double)cx / w : (double)cy / h;
-	/* whole pixels, for sharp borders */
-	const double dw = std::max(1.0, std::round(w * scale)), dh = std::max(1.0, std::round(h * scale));
+	const Placement p = PlaceVideo(obs_source_get_width(child), obs_source_get_height(child));
+	/* what is cropped must not end up on the background */
+	const gs_rect visible = {std::max(0, p.left), std::max(0, p.top),
+				 std::min(p.width, p.left + p.cx) - std::max(0, p.left),
+				 std::min(p.height, p.top + p.cy) - std::max(0, p.top)};
+	const bool cropped = crop.load().Any();
+	if (cropped)
+		gs_set_scissor_rect(&visible);
 	gs_matrix_push();
-	gs_matrix_translate3f((float)std::floor((cx - dw) / 2), (float)std::floor((cy - dh) / 2), 0.0f);
-	gs_matrix_scale3f((float)(dw / w), (float)(dh / h), 1.0f);
+	gs_matrix_translate3f((float)p.x, (float)p.y, 0.0f);
+	gs_matrix_scale3f((float)p.scaleX, (float)p.scaleY, 1.0f);
 	obs_source_video_render(child);
 	gs_matrix_pop();
+	if (cropped)
+		gs_set_scissor_rect(nullptr);
 }
 
 void ClipSource::VideoRender()
@@ -575,9 +599,14 @@ void ClipSource::VideoRender()
 	if (framed) {
 		cx = canvasWidth;
 		cy = canvasHeight;
+	} else if (g_effect) {
+		const Placement p = PlaceVideo(cx, cy);
+		cx = p.width;
+		cy = p.height;
 	}
+	const bool whole = !framed && !crop.load().Any();
 	const float g = gain;
-	if ((g >= 1.0f && !framed) || !g_effect) {
+	if ((g >= 1.0f && whole) || !g_effect) {
 		obs_source_video_render(child);
 		return;
 	}
@@ -598,7 +627,7 @@ void ClipSource::VideoRender()
 	gs_blend_state_push();
 	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 	if (picture)
-		DrawPicture(cx, cy);
+		DrawPicture();
 	gs_blend_state_pop();
 	gs_set_linear_srgb(prevLinear);
 	gs_texrender_end(texrender);
@@ -754,6 +783,16 @@ obs_properties_t *ClipSource::Properties()
 	p = obs_properties_add_float(props, S_BACKGROUND_FADE, T_("BackgroundFade"), 0.0, 60.0, 0.1);
 	obs_property_float_set_suffix(p, " s");
 	obs_property_set_long_description(p, T_("BackgroundFade.Tip"));
+
+	const std::pair<const char *, const char *> sides[] = {{S_CROP_TOP, "CropTop"},
+							       {S_CROP_BOTTOM, "CropBottom"},
+							       {S_CROP_LEFT, "CropLeft"},
+							       {S_CROP_RIGHT, "CropRight"}};
+	for (const auto &side : sides) {
+		p = obs_properties_add_int(props, side.first, T_(side.second), 0, 16384, 1);
+		obs_property_int_set_suffix(p, " px");
+		obs_property_set_long_description(p, T_("Crop.Tip"));
+	}
 
 	p = obs_properties_add_list(props, S_FADE_TO, T_("FadeTo"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(p, T_("FadeTo.Black"), "black");

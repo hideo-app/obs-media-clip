@@ -805,6 +805,96 @@ static void TestShape(const char *file)
 	}
 }
 
+/* ---- crop ----------------------------------------------------------------- */
+
+/* A white video with coloured borders, a tenth of its size on every side. */
+static void TestCrop(const char *file)
+{
+	ResetVideo(1280, 720);
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "file", file);
+	obs_source_t *s = obs_source_create("media_clip_source", "crop", d, nullptr);
+	Wait(500);
+	obs_set_output_source(0, s);
+	Wait(400);
+	const int w = (int)obs_source_get_width(s), h = (int)obs_source_get_height(s);
+	printf("%s: %dx%d\n", strrchr(file, '/') ? strrchr(file, '/') + 1 : file, w, h);
+	auto set = [&](int top, int bottom, int left, int right, const char *fit) {
+		obs_data_set_int(d, "crop_top", top);
+		obs_data_set_int(d, "crop_bottom", bottom);
+		obs_data_set_int(d, "crop_left", left);
+		obs_data_set_int(d, "crop_right", right);
+		obs_data_set_string(d, "fit", fit);
+		obs_data_set_string(d, "background", "black");
+		obs_source_update(s, d);
+		Wait(80);
+	};
+	auto size = [s](int cx, int cy) {
+		return (int)obs_source_get_width(s) == cx && (int)obs_source_get_height(s) == cy;
+	};
+	auto level = [s](int x, int y) { /* 255 white, 0 black, -1 a border */
+		const Pixel p = Grab(s, x, y);
+		if (p.r >= 235 && p.g >= 235 && p.b >= 235)
+			return 255;
+		return p.r <= 3 && p.g <= 3 && p.b <= 3 ? 0 : -1;
+	};
+	const int bw = w / 10, bh = h / 10, m = 4;
+	CHECK(level(w / 2, m) == -1 && level(w / 2, h - m) == -1 && level(m, h / 2) == -1 && level(w - m, h / 2) == -1);
+
+	/* each side takes away its own border */
+	set(bh, 0, 0, 0, "original");
+	CHECK(size(w, h - bh));
+	CHECK(level(w / 2, m) == 255 && level(w / 2, h - bh - m) == -1 && level(m, h / 2) == -1);
+	set(0, bh, 0, 0, "original");
+	CHECK(level(w / 2, m) == -1 && level(w / 2, h - bh - m) == 255);
+	set(0, 0, bw, 0, "original");
+	CHECK(size(w - bw, h));
+	CHECK(level(m, h / 2) == 255 && level(w - bw - m, h / 2) == -1);
+	set(0, 0, 0, bw, "original");
+	CHECK(level(m, h / 2) == -1 && level(w - bw - m, h / 2) == 255);
+
+	/* fitted: bars above and below cut, picture still wider than the canvas */
+	const int cx = w - 2 * bw, cy = h - 2 * bh;
+	for (const char *fit : {"width", "height"}) {
+		set(bh, bh, bw, bw, fit);
+		CHECK(size(1280, 720));
+		const double scale = fit[0] == 'w' ? 1280.0 / cx : 720.0 / cy;
+		const int left = (int)((1280 - cx * scale) / 2), top = (int)((720 - cy * scale) / 2);
+		CHECK(level(640, 360) == 255);
+		CHECK(level(std::max(left, 0) + m, 360) == 255 && level(640, std::max(top, 0) + m) == 255);
+		CHECK(level(1279 - std::max(left, 0) - m, 360) == 255 && level(640, 719 - std::max(top, 0) - m) == 255);
+		if (left > m) /* no border on the background */
+			CHECK(level(left - m, 360) == 0 && level(1279 - left + m, 360) == 0 && level(m, m) == 0);
+		if (top > m)
+			CHECK(level(640, top - m) == 0 && level(640, 719 - top + m) == 0);
+	}
+	set(bh, bh, 0, 0, "width"); /* the sides are kept */
+	const int top = (int)((720 - cy * 1280.0 / w) / 2);
+	CHECK(level(m, 360) == -1);
+	if (top > m)
+		CHECK(level(640, top - m) == 0 && level(640, top + m) == 255);
+
+	/* a crop bigger than the picture is refused, 0 is as before */
+	set(h, 0, 0, 0, "original");
+	CHECK(size(w, h) && level(w / 2, m) == -1 && level(w / 2, h / 2) == 255);
+	set(0, 0, 0, 0, "original");
+	CHECK(size(w, h) && level(w / 2, m) == -1);
+
+	/* faded too */
+	obs_data_set_double(d, "fade_in", 0.8);
+	set(bh, bh, bw, bw, "original");
+	obs_source_media_restart(s);
+	Wait(400);
+	CHECK(size(cx, cy));
+	CheckLevel(s, "cropped", Grab(s, m, m).r, 255, 0.8);
+	obs_set_output_source(0, nullptr);
+	Wait(100);
+	CHECK(size(cx, cy)); /* also when it is not playing */
+	obs_source_release(s);
+	obs_data_release(d);
+	Wait(100);
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -838,6 +928,9 @@ int main(int argc, char **argv)
 			TestFile(argv[i], false);
 			TestFile(argv[i], true);
 		}
+	} else if (strcmp(argv[3], "--crop") == 0) {
+		for (int i = 4; i < argc; i++)
+			TestCrop(argv[i]);
 	} else if (strcmp(argv[3], "--background") == 0 && argc > 4) {
 		RegisterCard();
 		if (argc == 5) {

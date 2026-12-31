@@ -74,6 +74,11 @@ Properties:
   video is scaled in the middle of it with its proportions, and what sticks out
   is cut. If the source was already resized in the scene, reset its transform
   (Ctrl+R).
+- **Crop** top, bottom, left, right: pixels of the video, as it is seen, to cut
+  away before it is fitted: for files with black bars inside the picture. *As the
+  video* takes the size that is left. A crop that would leave nothing is ignored.
+  When the picture is scaled up a thin line of the bar can remain: crop 1 or 2
+  pixels more.
 - **Background** (only when fitted): black or transparent, where the video does
   not cover the canvas and behind videos with transparency. It fades with the
   picture, unless it has a fade of its own:
@@ -135,6 +140,7 @@ the right arrow is *Fade out and stop*.
   it keeps the first picture decoded, so that the clip starts at once, but only
   if the clip is on screen (preview, program, projectors): the others close
   their file and use next to no memory.
+- `placement`: crop and size of the picture on the canvas.
 - `clip-source`: the OBS source. Pictures go through a hidden async source, so
   OBS does the colour conversion on the GPU (HDR and alpha included);
   `data/effects/fade.effect` applies the fade. Sound is faded sample by sample.
@@ -197,7 +203,7 @@ ctest -C RelWithDebInfo --test-dir build
 cmake --build build --config RelWithDebInfo --target package_zip
 ```
 
-The unit tests cover the fades, the timeline, the loudness meter, and the decoder and player on a
+The unit tests cover the fades, the timeline, the loudness meter, the crop, and the decoder and player on a
 generated file (exact picture and sample after a seek, timing, loop, pause).
 With `-DMC_BUILD_SMOKE=ON` there is also `smoke_obs`, which runs the plugin in
 the real libobs and checks pixels and sound (background fade and slow files included), and `ui_obs`, which uses the editor

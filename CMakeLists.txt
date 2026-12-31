@@ -173,7 +173,7 @@ add_custom_target(deploy
 option(MC_BUILD_TESTS "Build the unit tests" ON)
 if(MC_BUILD_TESTS)
     enable_testing()
-    foreach(_t fade timeline media loudness)
+    foreach(_t fade timeline media loudness placement)
         set(_src tests/test_${_t}.cpp)
         if(_t STREQUAL "media")
             list(APPEND _src src/media-decoder.cpp src/clip-reader.cpp src/clip-player.cpp)
@@ -203,6 +203,8 @@ endif()
 #   smoke_obs <media-clip.dll> <data dir> <white clip> [louder sound file]
 #   smoke_obs <media-clip.dll> <data dir> --files <file>...
 #   smoke_obs <media-clip.dll> <data dir> --background <white 640x360 clip> [other white clips]...
+#   smoke_obs <media-clip.dll> <data dir> --crop <640x360 clip> <the same rotated by 90 degrees> <4K clip>
+#     white, with coloured borders of 1/10 on every side
 # run from the bin/64bit folder of OBS
 option(MC_BUILD_SMOKE "Build the libobs smoke test" OFF)
 if(MC_BUILD_SMOKE)

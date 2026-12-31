@@ -8,6 +8,7 @@
 #pragma once
 
 #include "clip-player.hpp"
+#include "placement.hpp"
 
 #include <obs-module.h>
 #include <graphics/vec4.h>
@@ -15,9 +16,6 @@
 #include <memory>
 
 #define MC_SOURCE_ID "media_clip_source"
-
-/* how the picture fills the canvas */
-enum class Fit { Original, Width, Height };
 
 /* setting: instance used by the clip editor (starts paused, no fades while paused) */
 #define MC_S_EDITOR "editor_preview"
@@ -53,7 +51,9 @@ private:
 	void ReadCanvas();
 	bool Framed() const;
 	void TickCover(const mc::ClipPlayer::Status &s);
-	void DrawPicture(uint32_t cx, uint32_t cy);
+	void CheckCrop();
+	void DrawPicture();
+	mc::Placement PlaceVideo(uint32_t w, uint32_t h) const;
 	void OutputVideo(const mc::MediaItem &item, uint64_t ts, bool still);
 	void OutputAudio(const mc::MediaItem &item, uint64_t ts);
 
@@ -62,7 +62,8 @@ private:
 	std::unique_ptr<mc::ClipPlayer> player;
 	std::atomic<uint16_t> maxLuminance{0};
 	std::atomic<int> width{0}, height{0};
-	std::atomic<Fit> fit{Fit::Original};
+	std::atomic<mc::Fit> fit{mc::Fit::Original};
+	std::atomic<mc::Crop> crop{mc::Crop()};
 	std::atomic<bool> blackBackground{false};
 	std::atomic<uint32_t> canvasWidth{0}, canvasHeight{0};
 	std::atomic<bool> clearOnEnd{true};
