@@ -184,7 +184,7 @@ struct Recorder {
 	std::vector<float> audio;
 	uint64_t audioStart = 0, audioNext = 0;
 	uint64_t startedAt = 0, endedAt = 0;
-	int64_t maxGapNs = 0;
+	int64_t maxGapNs = 0, minLeadNs = INT64_MAX;
 	int ended = 0, stopped = 0;
 
 	static uint64_t Now()
@@ -200,7 +200,16 @@ struct Recorder {
 		audio.clear();
 		audioStart = audioNext = startedAt = endedAt = 0;
 		maxGapNs = 0;
+		minLeadNs = INT64_MAX;
 		ended = stopped = 0;
+	}
+	/* length without the silence added after the end */
+	size_t Heard() const
+	{
+		size_t n = audio.size();
+		while (n && audio[n - 1] == 0)
+			n--;
+		return n;
 	}
 	ClipPlayer::Callbacks Callbacks()
 	{
@@ -210,14 +219,22 @@ struct Recorder {
 			std::lock_guard<std::mutex> l(m);
 			pics.push_back({PictureNumber(i.frame.get()), ts, Now()});
 		};
-		c.audio = [this](const MediaItem &i, uint64_t ts) {
+		c.audio = [this](const MediaItem &i, uint64_t ts, bool jump, size_t before) {
 			std::lock_guard<std::mutex> l(m);
-			if (!audioStart)
+			minLeadNs = std::min(minLeadNs, (int64_t)(ts - Now()));
+			if (!audioStart) {
 				audioStart = ts;
-			else
+			} else if (jump) { /* replaces, like libobs */
+				if (ts < audioNext) {
+					const double back = (double)(audioNext - ts) * i.sampleRate / 1e9;
+					audio.resize(audio.size() - std::min(audio.size(), (size_t)std::llround(back)));
+				}
+			} else {
 				maxGapNs = std::max(maxGapNs, (int64_t)std::llabs((int64_t)(ts - audioNext)));
-			audioNext = ts + i.Samples() * 1000000000ull / i.sampleRate;
-			audio.insert(audio.end(), i.planes[0].begin(), i.planes[0].end());
+			}
+			const auto &p = i.planes[0];
+			audioNext = ts + (p.size() - before) * 1000000000ull / i.sampleRate;
+			audio.insert(audio.end(), p.begin() + before, p.end());
 		};
 		c.opened = [](const MediaInfo &) {};
 		c.error = [](const std::string &e) { printf("player error: %s\n", e.c_str()); };
@@ -259,13 +276,13 @@ static void TestPlayer(const char *path)
 		std::lock_guard<std::mutex> l(rec.m);
 		CHECK(rec.ended == 1);
 		CHECK_NEAR((rec.startedAt - t0) / 1e6, 0, 30); /* ready in advance */
-		CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1008, 30);
+		CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1070, 30);
 		CHECK(rec.pics.size() == 26); /* 62 (half shown) ... 87 */
 		for (size_t i = 0; i < rec.pics.size(); i++) {
 			CHECK(rec.pics[i].n == 62 + (int)i);
 			CHECK((int64_t)(rec.pics[i].at - rec.pics[i].ts) < 25000000);
 		}
-		CHECK(rec.audio.size() == RATE);
+		CHECK(rec.Heard() == RATE);
 		CHECK_NEAR((double)rec.audioStart - (double)rec.pics[0].ts, 0, 1e5);
 		auto expect = [](double t) { return (float)((1000 + t * 3000) / 32768); };
 		CHECK_NEAR(rec.audio[0], 0, 1e-6);
@@ -283,7 +300,7 @@ static void TestPlayer(const char *path)
 	p.audioInUs = 600000;
 	pl.SetParams(p);
 	pl.Restart();
-	Sleep(158); /* 8 ms lead + 150 ms */
+	Sleep(220); /* 70 ms lead + 150 ms */
 	{
 		const ClipPlayer::Status st = pl.GetStatus();
 		CHECK_NEAR(st.gain, (st.positionUs - 2500000) / 300000.0, 0.01);
@@ -292,7 +309,7 @@ static void TestPlayer(const char *path)
 	{
 		std::lock_guard<std::mutex> l(rec.m);
 		auto expect = [](double t) { return (float)((1000 + t * 3000) / 32768); };
-		CHECK(rec.audio.size() == RATE);
+		CHECK(rec.Heard() == RATE);
 		CHECK_NEAR(rec.audio[RATE * 3 / 10], expect(2.8) * 0.5, 2e-4);
 		CHECK_NEAR(rec.audio[RATE * 95 / 100], expect(3.45), 2e-4);
 	}
@@ -309,7 +326,8 @@ static void TestPlayer(const char *path)
 	{
 		std::lock_guard<std::mutex> l(rec.m);
 		CHECK(rec.ended == 0);
-		CHECK_NEAR(rec.audio.size() / (double)RATE, 1.5, 0.06);
+		CHECK_NEAR(rec.audio.size() / (double)RATE, 1.51, 0.06);
+		CHECK(rec.minLeadNs > 60000000);
 		CHECK_NEAR(rec.maxGapNs / 1e6, 0, 0.1);
 	}
 
@@ -321,6 +339,36 @@ static void TestPlayer(const char *path)
 	CHECK(rec.ended == 1);
 	CHECK(pl.GetStatus().state == PlayState::Ended);
 	CHECK_NEAR(pl.GetStatus().gain, 0, 1e-9);
+
+	/* also if the loop goes back in the meantime: the level never steps */
+	p.fadeInUs = p.fadeOutUs = 0;
+	p.startUs = 2000000;
+	p.endUs = 3000000;
+	pl.SetParams(p);
+	rec.Clear();
+	pl.Restart();
+	Sleep(70 + 900);
+	pl.FadeOutAndStop(600000);
+	Sleep(300);
+	CHECK(pl.GetStatus().state == PlayState::Playing);
+	CHECK_NEAR(pl.GetStatus().gain, 0.5, 0.05);
+	Sleep(450);
+	{
+		std::lock_guard<std::mutex> l(rec.m);
+		CHECK(rec.ended == 1);
+		CHECK_NEAR(rec.Heard() / (double)RATE, 1.5, 0.03);
+		const size_t f = rec.Heard() - RATE * 6 / 10;
+		for (size_t i = 1; i < rec.Heard(); i++) {
+			if (i % RATE == 0)
+				continue; /* back to the start */
+			if (std::fabs(rec.audio[i] - rec.audio[i - 1]) > 1e-3) {
+				printf("step at %zu (fade from %zu): %f %f\n", i, f, rec.audio[i - 1], rec.audio[i]);
+				CHECK(!"step");
+				break;
+			}
+		}
+	}
+	p.startUs = 2500000;
 
 	/* seek while idle shows the picture, resume goes on from there */
 	rec.Clear();
@@ -343,7 +391,7 @@ static void TestPlayer(const char *path)
 	{
 		std::lock_guard<std::mutex> l(rec.m);
 		CHECK(rec.pics.size() >= 6 && rec.pics[1].n == 126);
-		CHECK_NEAR(SampleTime(rec.audio[0]), 5.0, 0.001);
+		CHECK_NEAR(SampleTime(rec.audio[RATE / 100]) - 0.01, 5.0, 0.001);
 	}
 	const size_t n = rec.pics.size();
 	Sleep(150);
@@ -444,9 +492,9 @@ static void TestSoundFile(const char *path, const char *sound, const char *audio
 	Sleep(1200);
 	{
 		std::lock_guard<std::mutex> l(rec.m);
-		CHECK(rec.ended == 1 && rec.audio.size() == RATE / 2);
+		CHECK(rec.ended == 1 && rec.Heard() == RATE / 2);
 		CHECK_NEAR(SampleTime(-rec.audio[0]), 4.5, 0.001);
-		CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1008, 30);
+		CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1070, 30);
 	}
 
 	/* changed while playing: goes on from there, with a sound in step */
@@ -473,9 +521,11 @@ static void TestSoundFile(const char *path, const char *sound, const char *audio
 		CHECK_NEAR(k / (double)RATE, 0.7, 0.06);
 		CHECK(k < rec.audio.size());
 		if (k < rec.audio.size()) {
-			const double from = SampleTime(-rec.audio[k]);
-			CHECK_NEAR(from, 1.7, 0.06);
-			CHECK_NEAR((rec.audio.size() - k) / (double)RATE, 2.5 - from, 0.002);
+			while (k < rec.audio.size() && rec.audio[k] >= 0)
+				k++; /* silence in between */
+			const double from = SampleTime(-rec.audio[k + RATE / 100]) - 0.01;
+			CHECK_NEAR(from, 1.63, 0.06); /* 70 ms to start */
+			CHECK_NEAR((rec.Heard() - k) / (double)RATE, 2.5 - from, 0.002);
 		}
 	}
 
@@ -494,7 +544,7 @@ static void TestSoundFile(const char *path, const char *sound, const char *audio
 		std::lock_guard<std::mutex> l(rec.m);
 		CHECK(!rec.audio.empty() && !rec.pics.empty());
 		if (!rec.audio.empty())
-			CHECK_NEAR(SampleTime(rec.audio[0]), 2.0, 0.001);
+			CHECK_NEAR(SampleTime(rec.audio[RATE / 100]) - 0.01, 2.0, 0.001);
 	}
 }
 
@@ -519,9 +569,9 @@ static void TestRelease(const char *path)
 
 	auto whole = [&]() {
 		std::lock_guard<std::mutex> l(rec.m);
-		CHECK(rec.ended == 1 && rec.pics.size() == 26 && rec.audio.size() == RATE);
+		CHECK(rec.ended == 1 && rec.pics.size() == 26 && rec.Heard() == RATE);
 		CHECK(!rec.pics.empty() && rec.pics[0].n == 62);
-		CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1008, 30);
+		CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1070, 30);
 	};
 	const uint64_t t0 = Recorder::Now();
 	pl.Restart();
@@ -573,7 +623,7 @@ static void TestRelease(const char *path)
 		std::lock_guard<std::mutex> l(rec.m);
 		CHECK(!rec.audio.empty() && !rec.pics.empty());
 		if (!rec.audio.empty())
-			CHECK_NEAR(SampleTime(rec.audio[0]) * 1e6, at, 1000);
+			CHECK_NEAR((SampleTime(rec.audio[RATE / 100]) - 0.01) * 1e6, at, 1000);
 	}
 	pl.SetReady(false);
 	pl.Stop();
@@ -610,7 +660,10 @@ static void TestTail(const char *path)
 		return st.state == s && st.leaving == leaving;
 	};
 	pl.Restart();
-	CHECK(pl.GetStatus().starting);
+	{
+		const ClipPlayer::Status st = pl.GetStatus(); /* never neither */
+		CHECK(st.starting || st.state == PlayState::Playing);
+	}
 	Sleep(300);
 	CHECK(is(PlayState::Playing, false) && !pl.GetStatus().starting);
 	Sleep(550); /* 0.85 */
@@ -623,8 +676,8 @@ static void TestTail(const char *path)
 	CHECK(is(PlayState::Playing, true));
 	Sleep(400);
 	CHECK(is(PlayState::Ended, false) && rec.ended == 1);
-	CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1108, 30);
-	CHECK(rec.audio.size() == RATE * 6 / 10);
+	CHECK_NEAR((rec.endedAt - rec.startedAt) / 1e6, 1170, 30);
+	CHECK(rec.Heard() == RATE * 6 / 10);
 
 	/* restart and stop during the tail */
 	pl.Restart();

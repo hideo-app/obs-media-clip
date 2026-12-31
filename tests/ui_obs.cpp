@@ -580,7 +580,7 @@ static void TestBackground()
 		t.start();
 		Wait(200);
 		CHECK(obs_source_media_get_state(clip) == OBS_MEDIA_STATE_PLAYING);
-		CHECK_NEAR(obs_source_media_get_time(clip), t.elapsed() - 40, 80);
+		CHECK_NEAR(obs_source_media_get_time(clip), t.elapsed() - 110, 80);
 		if (gap[3] >= 1600) { /* the scene is still: half way in */
 			Wait(100);
 			const Pixel p = Program(0.03, 0.5);
@@ -589,7 +589,7 @@ static void TestBackground()
 		}
 		Wait(1700);
 		CHECK(side(0) && on());
-		CHECK_NEAR(obs_source_media_get_time(clip), t.elapsed() - 40, 80);
+		CHECK_NEAR(obs_source_media_get_time(clip), t.elapsed() - 110, 80);
 	}
 
 	/* hidden at once, shown again: from zero */

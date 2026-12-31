@@ -56,7 +56,7 @@ private:
 	void DrawPicture(gs_texture_t *cropped);
 	mc::Placement PlaceVideo(uint32_t w, uint32_t h) const;
 	void OutputVideo(const mc::MediaItem &item, uint64_t ts, bool still);
-	void OutputAudio(const mc::MediaItem &item, uint64_t ts);
+	void OutputAudio(const mc::MediaItem &item, uint64_t ts, bool jump, size_t before);
 
 	obs_source_t *source;
 	obs_source_t *child = nullptr;
@@ -91,6 +91,7 @@ private:
 
 	const unsigned editorId;
 	bool editor = false;
+	uint64_t audioEnd = 0; /* player thread: end of the last sound sent */
 	bool queued = false; /* player thread: pictures sent since the last still */
 
 	/* graphics thread */

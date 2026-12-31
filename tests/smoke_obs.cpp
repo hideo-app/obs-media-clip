@@ -21,6 +21,7 @@
 
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <set>
@@ -117,6 +118,13 @@ static void Wait(int ms)
 static double Seconds(obs_source_t *s)
 {
 	return obs_source_media_get_time(s) / 1000.0;
+}
+
+/* opening a big file takes a while: by the clip, not by the clock */
+static void WaitFor(obs_source_t *s, double seconds)
+{
+	for (int i = 0; i < 1000 && Seconds(s) < seconds; i++)
+		Wait(4);
 }
 
 /* fade level expected at the media time read around the grab */
@@ -590,7 +598,7 @@ static void TestBackground(const char *white)
 	CHECK(p.r > 60 && p.r < 200 && p.g > p.r + 20); /* dim picture, card behind */
 	Wait(450);
 	CHECK(is(5, 0, 0) && is(319, 0, 0) && is(320, 255, 255) && is(cx, 255, 255));
-	Wait(850); /* 1.6: 0.2 after the end */
+	Wait(915); /* 0.2 after the end; the clip starts after 0.07 */
 	CHECK(s.State() == OBS_MEDIA_STATE_PLAYING);
 	const double c1 = s.Cover(), c2 = s.Cover(cx, cy);
 	CHECK_NEAR(c1, 0.67, 0.12);
@@ -670,7 +678,7 @@ static void TestBackground(const char *white)
 	s.Show(true);
 	Wait(300);
 	CHECK_NEAR(s.Cover(), 0.5, 0.12);
-	CHECK_NEAR(Seconds(s.clip), 0.3, 0.1);
+	CHECK_NEAR(Seconds(s.clip), 0.23, 0.1);
 	Wait(450);
 	CHECK(is(5, 0, 0) && is(cx, 255, 255));
 
@@ -706,7 +714,7 @@ static void TestBackgroundFadeTo(const char *white)
 	s.Show(true);
 	Wait(300);
 	CHECK_NEAR(s.Cover(), 0.5, 0.12);
-	Wait(450);
+	Wait(515); /* the clip starts after 0.07 */
 	CHECK_NEAR(s.Cover(), 1, 0.01);
 	Pixel p = s.At(640, 180);
 	CHECK_NEAR(p.r, 190, 25);
@@ -722,7 +730,7 @@ static void TestBackgroundFadeTo(const char *white)
 	p = s.At(5, 5);
 	printf("colour, entry: %d %d %d\n", p.r, p.g, p.b);
 	CHECK(p.r <= 2 && p.b > 40 && p.g > 200);
-	Wait(640);
+	Wait(705);
 	p = s.At(5, 5);
 	CHECK(p.r <= 2 && p.g <= 2);
 	CHECK_NEAR(p.b, 255 * 0.3, 25);
@@ -821,7 +829,8 @@ static void TestShape(const char *file)
 			const Pixel p = fit[0] == 'w' ? s.At(640, i * 47) : s.At(i * 85, 360);
 			(p.r <= 2 && p.g <= 2 ? black : p.r >= 250 && p.g >= 250 ? white : other)++;
 		}
-		Wait(750); /* 1.5: half way out */
+		WaitFor(s.clip, 1.199);
+		Wait(300); /* half way out */
 		const double out = s.Cover(640, 360);
 		Wait(500);
 		const Pixel end = s.At(640, 360);
@@ -949,7 +958,8 @@ static void TestCropMoving(const char *file)
 			obs_data_set_string(d, "fit", fit);
 			obs_source_update(s, d);
 			obs_set_output_source(0, s);
-			Wait(250);
+			Wait(50);
+			WaitFor(s, 0.15);
 			/* the grey area on the source */
 			const int cw = x ? w - 2 * bw : w, ch = y ? h - 2 * bh : h;
 			const double cx = fit[0] == 'o' ? cw : 1280, cy = fit[0] == 'o' ? ch : 720;
@@ -1060,6 +1070,322 @@ static void TestCropColours(const char *file)
 	}
 }
 
+/* ---- what OBS puts in a recording ---------------------------------------- */
+
+/* the whole mix, as the encoders get it */
+struct Mix {
+	std::mutex m;
+	uint64_t from = 0;
+	std::vector<float> data;
+	std::vector<std::pair<uint64_t, int>> luma; /* centre of each picture */
+
+	static void Audio(void *p, size_t, audio_data *a)
+	{
+		Mix &x = *(Mix *)p;
+		std::lock_guard<std::mutex> l(x.m);
+		if (!x.from)
+			x.from = a->timestamp;
+		const float *f = (const float *)a->data[0];
+		x.data.insert(x.data.end(), f, f + a->frames);
+	}
+	static void Video(void *p, video_data *v)
+	{
+		Mix &x = *(Mix *)p;
+		std::lock_guard<std::mutex> l(x.m);
+		x.luma.push_back({v->timestamp, v->data[0][360 * v->linesize[0] + 640]});
+	}
+	Mix(bool video = false)
+	{
+		obs_add_raw_audio_callback(0, nullptr, Audio, this);
+		if (video)
+			obs_add_raw_video_callback(nullptr, Video, this);
+		withVideo = video;
+	}
+	~Mix()
+	{
+		obs_remove_raw_audio_callback(0, Audio, this);
+		if (withVideo)
+			obs_remove_raw_video_callback(Video, this);
+	}
+	size_t Index(uint64_t ts) const { return ts < from ? 0 : (size_t)((ts - from) * 48 / 1000000); }
+	bool withVideo = false;
+};
+
+struct Span {
+	double start = -1, end = -1; /* ms from the first time given: first and last sound */
+	int holes = 0;               /* silences of 64 samples or more in between */
+	int clicks = 0;              /* steps in the 440 Hz wave */
+	std::string where;
+};
+
+static Span Listen(Mix &x, uint64_t a, uint64_t b)
+{
+	std::lock_guard<std::mutex> l(x.m);
+	Span r;
+	const size_t i0 = x.Index(a), i1 = std::min(x.data.size(), x.Index(b));
+	size_t first = i1, last = 0;
+	for (size_t i = i0; i < i1; i++) {
+		if (std::fabs(x.data[i]) > 1e-4f) {
+			first = std::min(first, i);
+			last = i;
+		}
+	}
+	if (first >= i1)
+		return r;
+	r.start = (first - i0) / 48.0;
+	r.end = (last - i0) / 48.0;
+	auto note = [&](const char *what, size_t i, size_t n) {
+		char t[64];
+		snprintf(t, sizeof(t), " %s@%.1fms(%zu)", what, (i - first) / 48.0, n);
+		if (r.where.size() < 300)
+			r.where += t;
+	};
+	size_t zeros = 0, lastClick = 0;
+	for (size_t i = first; i <= last; i++) {
+		if (std::fabs(x.data[i]) <= 1e-4f) {
+			zeros++;
+		} else {
+			if (zeros >= 64) {
+				r.holes++;
+				note("hole", i - zeros, zeros);
+			}
+			zeros = 0;
+		}
+		/* the edges of holes are not counted twice */
+		if (i > first + 1 && i < last && std::fabs(x.data[i + 1] - 2 * x.data[i] + x.data[i - 1]) > 0.006f &&
+		    i > lastClick + 200) {
+			lastClick = i;
+			r.clicks++;
+			note("click", i, 0);
+		}
+	}
+	return r;
+}
+
+static obs_source_t *Tone(const char *file, double start, double end, bool loop)
+{
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "file", file);
+	obs_data_set_double(d, "start", start);
+	obs_data_set_double(d, "end", end);
+	obs_data_set_bool(d, "loop", loop);
+	obs_source_t *s = obs_source_create("media_clip_source", "tone", d, nullptr);
+	obs_data_release(d);
+	Wait(500);
+	return s;
+}
+
+/* MC_REC = file.mkv: also a real recording, with FLAC sound. Now and then OBS
+ * crashes when it stops: ffmpeg_output frees its encoder while a picture is
+ * still being encoded. The recording is complete by then. */
+struct Recording {
+	obs_output_t *out = nullptr;
+	Recording()
+	{
+		const char *path = getenv("MC_REC");
+		if (!path)
+			return;
+		obs_module_t *m = nullptr;
+		char dir[MAX_PATH]; /* absolute, or its DLLs are not found */
+		GetFullPathNameA("..\\..", MAX_PATH, dir, nullptr);
+		const std::string obs = dir;
+		CHECK(obs_open_module(&m, (obs + "/core/obs-ffmpeg/obs-ffmpeg.dll").c_str(),
+				      (obs + "/data/obs-plugins/obs-ffmpeg").c_str()) == MODULE_SUCCESS);
+		CHECK(m && obs_init_module(m));
+		obs_data_t *d = obs_data_create();
+		obs_data_set_string(d, "url", path);
+		obs_data_set_string(d, "format_name", "matroska");
+		obs_data_set_string(d, "video_encoder", "mpeg4");
+		obs_data_set_int(d, "video_encoder_id", 12); /* AV_CODEC_ID_MPEG4 */
+		obs_data_set_int(d, "video_bitrate", 1000);
+		obs_data_set_string(d, "video_settings", "threads=1"); /* with more it can hang */
+		obs_data_set_string(d, "audio_encoder", "flac");
+		obs_data_set_int(d, "audio_encoder_id", 0x1500c); /* AV_CODEC_ID_FLAC */
+		obs_data_set_int(d, "audio_bitrate", 320);
+		obs_data_set_int(d, "gop_size", 250);
+		out = obs_output_create("ffmpeg_output", "rec", d, nullptr);
+		obs_data_release(d);
+		obs_output_set_mixers(out, 1);
+		obs_output_set_media(out, obs_get_video(), obs_get_audio());
+		CHECK(obs_output_start(out));
+		Wait(500);
+	}
+	~Recording()
+	{
+		if (!out)
+			return;
+		obs_output_stop(out);
+		Wait(1000);
+		obs_output_release(out);
+	}
+};
+
+/* starts on air: no hole in the sound (file: a 440 Hz tone, peak 0.088) */
+static void TestStarts(const char *file, int count)
+{
+	obs_source_t *s = Tone(file, 0.5, 0, false);
+	int bad = 0, clicks = 0, late = 0;
+	double lo = 1e9, hi = 0;
+	{
+		Recording rec;
+		Mix x;
+		for (int i = 0; i < count; i++) {
+			const uint64_t a = os_gettime_ns();
+			obs_set_output_source(0, s);
+			Wait(1750 + i % 7);
+			const uint64_t b = os_gettime_ns();
+			const double at = Seconds(s);
+			const int state = obs_source_media_get_state(s);
+			obs_set_output_source(0, nullptr);
+			Wait(150);
+			const Span r = Listen(x, a, b - 30000000);
+			if (r.start < 0 && state != OBS_MEDIA_STATE_PLAYING) {
+				late++; /* very busy computer: the file is still being opened */
+				continue;
+			}
+			lo = std::min(lo, r.start);
+			hi = std::max(hi, r.start);
+			bad += r.holes > 0 || r.start < 0;
+			clicks += r.clicks;
+			if (r.holes || r.start < 0 || r.clicks > 0)
+				printf("start %d: from %.1f ms, state %d at %.2f s, mixed up to %.0f of %.0f ms:%s\n", i,
+				       r.start, state, at, x.data.size() / 48.0 - (double)(a - x.from) / 1e6,
+				       (b - a) / 1e6, r.where.c_str());
+		}
+	}
+	printf("STARTS %s: %d of %d with holes, %d clicks, %d not opened in time, sound after %.0f-%.0f ms\n", file, bad, count,
+	       clicks, late, lo, hi);
+	CHECK(bad == 0 && late <= count / 10);
+	obs_source_release(s);
+	Wait(50);
+}
+
+/* pause, resume, seek, loop, volume, fade out: no steps, no late sound */
+static void TestControls(const char *file, int rounds)
+{
+	for (int k = 0; k < rounds; k++) {
+		obs_source_t *s = Tone(file, 1, 3, true); /* whole periods: the loop joins up */
+		{
+			Mix x;
+			const auto say = [&](const char *what, const Span &r) {
+				printf("CONTROL %-7s %6.1f - %6.1f ms, %d holes, %d clicks%s\n", what, r.start, r.end,
+				       r.holes, r.clicks, r.where.c_str());
+			};
+			uint64_t a = os_gettime_ns();
+			obs_set_output_source(0, s);
+			Wait(4700 + 3 * k);
+			uint64_t b = os_gettime_ns();
+			Wait(60);
+			Span r = Listen(x, a, b - 30000000);
+			say("loop", r);
+			CHECK(r.holes == 0 && r.clicks == 0 && r.start > 0);
+
+			a = os_gettime_ns();
+			obs_source_media_play_pause(s, true);
+			Wait(400);
+			r = Listen(x, a, os_gettime_ns());
+			say("pause", r);
+			CHECK(r.clicks == 0 && r.holes == 0 && r.end < 40);
+
+			a = os_gettime_ns();
+			obs_source_media_play_pause(s, false);
+			Wait(400);
+			r = Listen(x, a, os_gettime_ns());
+			say("resume", r);
+			CHECK(r.clicks == 0 && r.holes == 0 && r.start > 0 && r.start < 130);
+
+			a = os_gettime_ns();
+			obs_source_media_set_time(s, 1000);
+			Wait(500);
+			r = Listen(x, a, os_gettime_ns());
+			say("seek", r);
+			CHECK(r.clicks == 0 && r.holes == 1);
+
+			obs_data_t *d = obs_source_get_settings(s);
+			a = os_gettime_ns();
+			obs_data_set_double(d, "volume", -12);
+			obs_source_update(s, d);
+			Wait(150);
+			obs_data_set_double(d, "volume", 0);
+			obs_source_update(s, d);
+			obs_data_release(d);
+			Wait(250);
+			r = Listen(x, a, os_gettime_ns());
+			say("volume", r);
+			CHECK(r.clicks == 0 && r.holes == 0);
+
+			a = os_gettime_ns();
+			obs_source_media_next(s); /* fade out and stop: 1 s */
+			Wait(1300);
+			r = Listen(x, a, os_gettime_ns());
+			say("fade", r);
+			CHECK(r.clicks == 0 && r.holes == 0);
+			CHECK_NEAR(r.end, 1000, 25);
+			{
+				/* level half way */
+				std::lock_guard<std::mutex> l(x.m);
+				const size_t i = x.Index(a + 500000000);
+				float peak = 0;
+				for (size_t j = i - 60; j < i + 60 && j < x.data.size(); j++)
+					peak = std::max(peak, std::fabs(x.data[j]));
+				printf("CONTROL level in the middle of the fade: %.4f\n", peak);
+				CHECK_NEAR(peak, 0.0442, 0.003);
+			}
+
+			obs_source_media_restart(s);
+			Wait(700);
+			a = os_gettime_ns();
+			obs_source_media_stop(s);
+			Wait(300);
+			r = Listen(x, a, os_gettime_ns());
+			say("stop", r);
+			CHECK(r.clicks == 0 && r.holes == 0 && r.end < 40);
+			obs_set_output_source(0, nullptr);
+		}
+		obs_source_release(s);
+		Wait(50);
+	}
+}
+
+/* file with a white flash and a beep at each second, 0.1 s long */
+static void TestSync(const char *file, int starts)
+{
+	obs_source_t *s = Tone(file, 0.5, 0, false);
+	std::vector<double> off;
+	for (int k = 0; k < starts; k++) {
+		Mix x(true);
+		obs_set_output_source(0, s);
+		Wait(5900 + 5 * k);
+		obs_set_output_source(0, nullptr);
+		Wait(100);
+		std::lock_guard<std::mutex> l(x.m);
+		for (size_t i = 1; i < x.luma.size(); i++) {
+			if (x.luma[i - 1].second > 100 || x.luma[i].second < 100)
+				continue;
+			const uint64_t t = x.luma[i].first;
+			const size_t c = x.Index(t);
+			for (size_t j = c > 9600 ? c - 9600 : 0; j < c + 9600 && j < x.data.size(); j++) {
+				if (std::fabs(x.data[j]) > 0.01f) {
+					off.push_back(((double)j - (double)c) / 48.0);
+					break;
+				}
+			}
+		}
+	}
+	double sum = 0, lo = 1e9, hi = -1e9;
+	for (double o : off) {
+		sum += o;
+		lo = std::min(lo, o);
+		hi = std::max(hi, o);
+	}
+	printf("SYNC %s: beep %+.1f ms after the flash (%.1f to %.1f, %zu flashes)\n", file, sum / off.size(), lo, hi,
+	       off.size());
+	CHECK(off.size() >= (size_t)starts * 4);
+	CHECK_NEAR(sum / off.size(), 0, 20);
+	obs_source_release(s);
+	Wait(50);
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1093,6 +1419,12 @@ int main(int argc, char **argv)
 			TestFile(argv[i], false);
 			TestFile(argv[i], true);
 		}
+	} else if (strcmp(argv[3], "--starts") == 0 && argc > 5) {
+		TestStarts(argv[5], atoi(argv[4]));
+	} else if (strcmp(argv[3], "--controls") == 0 && argc > 5) {
+		TestControls(argv[5], atoi(argv[4]));
+	} else if (strcmp(argv[3], "--sync") == 0 && argc > 5) {
+		TestSync(argv[5], atoi(argv[4]));
 	} else if (strcmp(argv[3], "--crop") == 0) {
 		for (int i = 4; i < argc; i++)
 			TestCrop(argv[i]);

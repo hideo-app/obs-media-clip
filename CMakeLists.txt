@@ -208,6 +208,11 @@ endif()
 #   smoke_obs <media-clip.dll> <data dir> --moving <file>...
 #     another grey at every picture, with red borders of 1/10 on every side
 #   smoke_obs <media-clip.dll> <data dir> --colours <file at least 1 s long>...
+#   smoke_obs <media-clip.dll> <data dir> --starts <count> <file>
+#   smoke_obs <media-clip.dll> <data dir> --controls <count> <file>
+#     what OBS mixes (with MC_REC = file.mkv also recorded, in FLAC), with a 440 Hz tone, peak 0.088, at least 5 s long
+#   smoke_obs <media-clip.dll> <data dir> --sync <count> <file>
+#     a white flash and a beep at each second, 0.1 s long, for at least 7 s
 # run from the bin/64bit folder of OBS
 option(MC_BUILD_SMOKE "Build the libobs smoke test" OFF)
 if(MC_BUILD_SMOKE)

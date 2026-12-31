@@ -90,6 +90,8 @@ Properties:
   cannot be opened the original audio is used, and the editor says so.
 - When another file is chosen, start, end and volume are reset and the original
   audio is back; the fades are kept.
+- Picture and sound start together, about 0.07 s after the command: OBS needs
+  the sound in advance, or it leaves holes in it.
 - Files of unknown length have no timeline: start, end (0 = end of the file),
   fades and volume are plain fields there.
 - **Restart when the source becomes active** (default): the clip starts when

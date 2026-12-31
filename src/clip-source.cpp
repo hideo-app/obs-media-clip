@@ -146,7 +146,13 @@ void ClipSource::OutputVideo(const MediaItem &item, uint64_t ts, bool still)
 	}
 }
 
-void ClipSource::OutputAudio(const MediaItem &item, uint64_t ts)
+/* libobs appends a block to its queue when the timestamp is within 70 ms of the
+ * end of the previous one, whatever the exact value. Otherwise it puts it in
+ * its place and drops what follows. To replace sound already sent, or to start
+ * at an exact time, a short block is therefore sent far ahead first: the next
+ * one is then never "near", and drops it. That block also takes what is left
+ * in the resampler and in the filters. */
+void ClipSource::OutputAudio(const MediaItem &item, uint64_t ts, bool jump, size_t before)
 {
 	static const speaker_layout layouts[] = {SPEAKERS_UNKNOWN, SPEAKERS_MONO,    SPEAKERS_STEREO,
 						 SPEAKERS_2POINT1, SPEAKERS_4POINT0, SPEAKERS_4POINT1,
@@ -155,14 +161,23 @@ void ClipSource::OutputAudio(const MediaItem &item, uint64_t ts)
 	if (!ch || ch >= std::size(layouts))
 		return;
 	obs_source_audio out = {};
-	for (size_t i = 0; i < ch; i++)
-		out.data[i] = (const uint8_t *)item.planes[i].data();
-	out.frames = (uint32_t)item.Samples();
 	out.speakers = layouts[ch];
 	out.format = AUDIO_FORMAT_FLOAT_PLANAR;
 	out.samples_per_sec = item.sampleRate;
+	if (jump) {
+		const std::vector<float> silence(before ? 0 : 256);
+		for (size_t i = 0; i < ch; i++)
+			out.data[i] = (const uint8_t *)(before ? item.planes[i].data() : silence.data());
+		out.frames = (uint32_t)(before ? before : silence.size());
+		out.timestamp = std::max(ts, audioEnd) + 200000000;
+		obs_source_output_audio(source, &out);
+	}
+	for (size_t i = 0; i < ch; i++)
+		out.data[i] = (const uint8_t *)(item.planes[i].data() + before);
+	out.frames = (uint32_t)(item.Samples() - before);
 	out.timestamp = ts;
 	obs_source_output_audio(source, &out);
+	audioEnd = ts + out.frames * 1000000000ull / item.sampleRate;
 }
 
 /* ---- source -------------------------------------------------------------- */
@@ -181,7 +196,9 @@ ClipSource::ClipSource(obs_data_t *settings, obs_source_t *src) : source(src), e
 	ClipPlayer::Callbacks cb;
 	cb.now = []() { return os_gettime_ns(); };
 	cb.video = [this](const MediaItem &i, uint64_t ts, bool still) { OutputVideo(i, ts, still); };
-	cb.audio = [this](const MediaItem &i, uint64_t ts) { OutputAudio(i, ts); };
+	cb.audio = [this](const MediaItem &i, uint64_t ts, bool jump, size_t before) {
+		OutputAudio(i, ts, jump, before);
+	};
 	cb.opened = [this](const MediaInfo &i) {
 		const bool side = i.rotation == 90 || i.rotation == 270;
 		width = side ? i.height : i.width;

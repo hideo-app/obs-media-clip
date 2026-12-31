@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -28,7 +29,12 @@ public:
 		std::function<uint64_t()> now; /* ns, same clock as the timestamps */
 		/* still: picture to hold, the clip is not playing */
 		std::function<void(const MediaItem &, uint64_t ts, bool still)> video;
-		std::function<void(const MediaItem &, uint64_t ts)> audio; /* faded, with the volume */
+		/* faded, with the volume. Handed over well in advance; with "jump"
+		 * it replaces whatever was handed over from ts on, otherwise it
+		 * follows the previous block. The first "before" samples come
+		 * before ts and are not to be heard: they only prepare what
+		 * processes the sound. */
+		std::function<void(const MediaItem &, uint64_t ts, bool jump, size_t before)> audio;
 		std::function<void(const MediaInfo &)> opened; /* also after a new sound file */
 		std::function<void(const std::string &)> error;
 		std::function<void()> started;
@@ -79,9 +85,34 @@ private:
 		bool stop = false;
 		bool wake = false;
 		bool ready = false; /* SetReady() called */
+		bool fade = false;  /* FadeOutAndStop() called */
 		std::optional<bool> pause;
 		std::optional<int64_t> seek;
-		bool Any() const { return open || sound || prime || restart || stop || wake || ready || pause || seek; }
+		bool Any() const { return open || sound || prime || restart || stop || wake || ready || fade || pause || seek; }
+	};
+
+	/* Time "t": us played since the start or the last seek, without pauses.
+	 * It goes on through the rounds of a loop. */
+	struct Round {
+		int64_t at = 0;    /* t of its beginning */
+		int64_t from = 0;  /* file position there */
+		int64_t start = 0; /* start point of the clip, for the fades */
+	};
+	struct Queued {
+		MediaItem item;
+		int64_t at = 0; /* t */
+		unsigned round = 0;
+	};
+	struct Sent {
+		std::vector<std::vector<float>> raw; /* as read; none: silence added here */
+		int64_t pts = 0;
+		std::vector<std::vector<float>> out;
+		int sampleRate = 0;
+		int64_t at = 0;
+		unsigned round = 0;
+		uint64_t ts = 0;
+		double volume0 = 1, volume1 = 1;
+		uint64_t EndOs() const { return ts + out[0].size() * 1000000000ull / sampleRate; }
 	};
 
 	void Run();
@@ -92,15 +123,34 @@ private:
 	bool Reopen(bool prime);
 	void Release();
 	void PrimeIdle(int64_t us);
+	void Load(int64_t us, int64_t aheadUs);
 	void Prime(int64_t us);
 	void StartFrom(int64_t us);
 	void ShowPicture(int64_t us);
-	void Finish();
+	void Finish(uint64_t endOs);
 	bool WaitUntil(uint64_t os);
-	bool Fetch();
+	bool CanFetch() const;
+	bool Fetch(bool mayLoop);
+	void Push(MediaItem &&item);
+	void NextRound();
+	void JoinSeek();
+	void AdoptSeek();
+	void CheckRounds();
+	void ClearQueues();
+	void EmitVideo(uint64_t now);
+	void EmitAudio(uint64_t now);
+	void EmitSilence(uint64_t ns);
+	void CloseAudio();
+	void CutAudio();
+	void TakeBack(uint64_t fromOs);
+	void RewriteAudio();
+	MediaItem Heard(uint64_t fromOs, uint64_t toOs) const;
 
+	uint64_t OsLocked(int64_t t) const { return anchorOs + (uint64_t)(t * 1000); }
+	int64_t TimeLocked() const;
+	const Round &RoundLocked(int64_t t) const;
+	int64_t EndTimeLocked() const;
 	int64_t PositionLocked() const;
-	int64_t EndLocked() const;
 	void StopLocked();
 	double GainLocked(int64_t pos) const;
 	void SetIdle(PlayState s, int64_t pos);
@@ -113,21 +163,46 @@ private:
 	ClipParams params;
 	MediaInfo info;
 	int64_t start = 0, end = kNoEnd;
-	int64_t runStart = 0; /* start point of the clip being played */
 	PlayState state = PlayState::None;
-	uint64_t anchorOs = 0; /* playing: file position anchorPos at time anchorOs */
-	int64_t anchorPos = 0; /* otherwise: current position */
-	int64_t manualStart = -1, manualLen = 0; /* fade out and stop */
+	uint64_t anchorOs = 0;    /* playing: when t is 0 */
+	std::deque<Round> rounds; /* the one being played and those already prepared */
+	int64_t heldTime = 0;     /* not playing: t */
+	int64_t anchorPos = 0;    /* not playing: file position */
+	bool manual = false;      /* fade out and stop */
+	int64_t manualAt = 0, manualLen = 1;
 	uint64_t tailStart = 0; /* playing the tail since then */
 	bool starting = false, stopping = false;
 	bool keepReady = true;
+	bool seekDone = false; /* see loopSeek */
 	bool quit = false;
 
 	/* player thread only */
 	ClipReader reader;
-	std::deque<MediaItem> pending;
-	int64_t primedAt = -1; /* pending holds the clip from this position */
+	std::deque<Queued> pictures, sounds;
+	std::optional<MediaItem> held; /* read, but after the end */
+	bool fileEnd = false;
+	Round feed;             /* being read */
+	unsigned feedRound = 0; /* its number */
+	int64_t feedEnd = 0;    /* clip range when a further round was prepared */
+	int64_t readTo = 0;     /* t up to which everything has been read */
+	bool refill = false;    /* a picture has just gone: best moment to decode */
+	int64_t primedAt = -1;  /* the queues hold the clip from this position */
 	int64_t lastEnd = 0;
+
+	/* A loop goes back to its start while its last moments are still being
+	 * played. Nobody else uses the reader until JoinSeek(). */
+	std::optional<MediaItem> loopFirst;
+	std::future<void> loopSeek;
+
+	/* sound handed over */
+	std::deque<Sent> sent;   /* what is still to be heard */
+	bool audioOpen = false;  /* the next block follows the previous one */
+	uint64_t audioNext = 0;  /* its end */
+	unsigned audioRound = 0;
+	bool rewrite = false;    /* the next block replaces what follows audioNext */
+	bool soften = false;     /* the next block starts in the middle of the sound */
+	uint64_t softFrom = 0;
+	int64_t soundFade = 0;   /* t from which "fade out and stop" lowers the sound */
 	double volume = -1; /* in use; negative: none yet */
 	bool released = false; /* closed by Release() */
 
