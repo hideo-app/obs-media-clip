@@ -28,13 +28,20 @@ Requirements:
 - [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe),
   usually already present: OBS needs it too.
 
+Close OBS, run `media-clip-<version>-windows-x64-installer.exe` from the
+Releases page, then start OBS. The installer is not signed: if SmartScreen
+stops it, choose *More info > Run anyway*. To uninstall, use the Windows
+*Installed apps* page.
+
+Or by hand, with the zip:
+
 1. Close OBS.
 2. Extract `media-clip-<version>-windows-x64.zip` into
    `%ProgramData%\obs-studio\plugins`. You should end up with
    `%ProgramData%\obs-studio\plugins\media-clip\bin\64bit\media-clip.dll`.
 3. Start OBS and add a **Media Clip** source.
 
-To uninstall, close OBS and delete the `media-clip` folder.
+To uninstall a zip install, close OBS and delete the `media-clip` folder.
 
 ## Usage
 
@@ -203,7 +210,11 @@ cmake --build build --config RelWithDebInfo --target deploy
 ```
 ctest -C RelWithDebInfo --test-dir build
 cmake --build build --config RelWithDebInfo --target package_zip
+cmake --build build --config RelWithDebInfo --target package_installer
 ```
+
+`package_installer` also builds the zip, and needs
+[Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 The unit tests cover the fades, the timeline, the loudness meter, the crop, and the decoder and player on a
 generated file (exact picture and sample after a seek, timing, loop, pause).
